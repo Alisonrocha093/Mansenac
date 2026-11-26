@@ -1,662 +1,2979 @@
-# -*- coding: utf-8 -*-
 """
-GESTÃO DE ORDENS DE SERVIÇO - SENAC
-Nova arquitetura baseada no app2.py, com banco único OrdemServico em CSV.
+Gerenciador de OS & Relatórios IA  —  versão base única (OrdemServico.csv)
 
-Execução:
-    pip install -r requirements.txt
-    streamlit run app.py
+• Uma única base (CSV exportado do Power BI, colunas no formato OrdemServico[Column1.xxx])
+  alimenta dashboard, painel das unidades, NLP, pesquisa, relatórios de IA e chat.
+• As unidades do Senac são separadas pela coluna  OrdemServico[Column1.unidade].
+• Fontes de dados (ordem de prioridade):
+    1) arquivo enviado na barra lateral (apenas usuários com acesso total "*")
+    2) link remoto em  st.secrets["BASE_OS_URL"]  (SharePoint/OneDrive, CSV ou XLSX)
+    3) arquivo local  OrdemServico.csv  na pasta do app
 
-Opcional (IA Groq): configure GROQ_API_KEY em .streamlit/secrets.toml
-ou informe a chave na barra lateral.
+Segredos (.streamlit/secrets.toml):
+    GROQ_API_KEY = "..."
+    BASE_OS_URL  = "https://.../OrdemServico.csv"        # opcional
+    [SENHA_APP]    usuario = "senha inicial"
+    [PERMISSOES]   usuario = ["*"]  ou  ["HOTEL", "CEP ZONA NORTE"]   # nomes iguais aos da coluna unidade
+    [SENHAS_STORAGE] github_token / repo / path / branch               # opcional (senhas persistentes)
 """
-
-import io
 import os
+import io
+import hmac
+import hashlib
+import secrets as _pysecrets
 import re
+import json
+import base64
 import unicodedata
-from datetime import date
-
+from html import escape as _esc
+import requests
 import numpy as np
 import pandas as pd
+import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
-import streamlit as st
-
-try:
-    from groq import Groq
-except Exception:
-    Groq = None
+from groq import Groq
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.cluster import KMeans
+from plotly.subplots import make_subplots
 
 
-# ---------------------------------------------------------------------
-# CONFIGURAÇÃO E IDENTIDADE VISUAL
-# ---------------------------------------------------------------------
+# ==========================================
+# CONFIGURAÇÃO DA PÁGINA (STREAMLIT)
+# ==========================================
 st.set_page_config(
-    page_title="Gestão de Ordens de Serviço | SENAC",
+    page_title="Gerenciador de OS & Relatórios IA",
     page_icon="🛠️",
-    layout="wide",
-    initial_sidebar_state="expanded",
+    layout="wide"
 )
 
 st.markdown("""
-<style>
-:root {
- --bg:#0B1220; --surface:#111A2E; --surface2:#16213A;
- --border:#243049; --text:#E2E8F0; --muted:#94A3B8; --accent:#60A5FA;
-}
-.stApp,[data-testid="stAppViewContainer"]{background:var(--bg);color:var(--text)}
-[data-testid="stSidebar"]{background:#0E1628;border-right:1px solid var(--border)}
-h1,h2,h3,h4{color:#F1F5F9!important}
-p,label,[data-testid="stWidgetLabel"]{color:#CBD5E1}
-[data-testid="stMetric"]{background:var(--surface);border:1px solid var(--border);
- padding:14px;border-radius:12px}
-[data-testid="stMetricValue"]{color:#F1F5F9}
-[data-testid="stExpander"]{background:var(--surface);border:1px solid var(--border);border-radius:10px}
-[data-testid="stFileUploaderDropzone"]{background:var(--surface);border:1px dashed var(--border)}
-.stButton button,.stDownloadButton button{border-radius:9px}
-.hero{padding:22px 26px;border-radius:14px;margin-bottom:18px;
- background:linear-gradient(135deg,#0F2A5C,#1D4ED8);border:1px solid #3B82F6}
-.hero h2{margin:0;color:white!important}.hero p{margin:5px 0 0;color:#DBEAFE}
-.small-muted{color:#94A3B8;font-size:.85rem}
-</style>
-""", unsafe_allow_html=True)
-
-RAW_PREFIX = "OrdemServico[Column1."
-COL = {
-    "id": RAW_PREFIX + "idOrdemServico]",
-    "codigo": RAW_PREFIX + "codigoOrdemServio]",
-    "status": RAW_PREFIX + "status]",
-    "tipo_manutencao": RAW_PREFIX + "tipoManutencao]",
-    "solicitante": RAW_PREFIX + "solicitante]",
-    "abertura": RAW_PREFIX + "dataAbertura]",
-    "prevista": RAW_PREFIX + "dataExecucaoPrevista]",
-    "unidade": RAW_PREFIX + "unidade]",
-    "prioridade": RAW_PREFIX + "prioridade]",
-    "tipo_falha": RAW_PREFIX + "tipoFalha]",
-    "finalizacao": RAW_PREFIX + "dataFinalizacao]",
-    "sintoma": RAW_PREFIX + "sintoma]",
-    "causa": RAW_PREFIX + "causaDefeito]",
-    "solucao": RAW_PREFIX + "solucaoDefeito]",
-    "observacao": RAW_PREFIX + "observacaoAbertura]",
-    "plano": RAW_PREFIX + "nomePlanoManutencao]",
-    "cancelamento": RAW_PREFIX + "dataCancelamento]",
-}
-
-ALIAS = {
-    "ID OS": "ID_OS", "CÓDIGO OS": "CODIGO_OS", "STATUS": "STATUS",
-    "TIPO DE MANUTENÇÃO": "TIPO_MANUTENCAO", "SOLICITANTE": "SOLICITANTE",
-    "DATA DE ABERTURA": "DATA_ABERTURA", "DATA EXECUÇÃO PREVISTA": "DATA_PREVISTA",
-    "UNIDADE": "UNIDADE", "PRIORIDADE": "PRIORIDADE", "TIPO DE FALHA": "TIPO_FALHA",
-    "DATA DE FINALIZAÇÃO": "DATA_FINALIZACAO", "SINTOMA": "SINTOMA",
-    "CAUSA DO DEFEITO": "CAUSA_DEFEITO", "SOLUÇÃO DO DEFEITO": "SOLUCAO_DEFEITO",
-    "OBSERVAÇÃO DE ABERTURA": "OBSERVACAO_ABERTURA",
-    "PLANO DE MANUTENÇÃO": "PLANO_MANUTENCAO", "DATA DE CANCELAMENTO": "DATA_CANCELAMENTO",
-}
-DATE_COLS = ["DATA_ABERTURA", "DATA_PREVISTA", "DATA_FINALIZACAO", "DATA_CANCELAMENTO"]
-TEXT_COLS = ["STATUS","TIPO_MANUTENCAO","SOLICITANTE","UNIDADE","PRIORIDADE",
-             "TIPO_FALHA","SINTOMA","CAUSA_DEFEITO","SOLUCAO_DEFEITO",
-             "OBSERVACAO_ABERTURA","PLANO_MANUTENCAO"]
-
-
-# ---------------------------------------------------------------------
-# LEITURA CSV ROBUSTA E MAPEAMENTO DA BASE
-# ---------------------------------------------------------------------
-def ler_csv(upload):
-    """Lê CSV com BOM/acentos e delimitadores comuns; tenta preservar todas as linhas."""
-    if hasattr(upload, "getvalue"):
-        bruto = upload.getvalue()
-    elif hasattr(upload, "read"):
-        bruto = upload.read()
-    else:
-        bruto = upload
-    erros = []
-    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
-        for sep in (",", ";", "\t", "|"):
-            try:
-                d = pd.read_csv(
-                    io.BytesIO(bruto), encoding=enc, sep=sep,
-                    engine="python", on_bad_lines="warn",
-                    dtype=str, keep_default_na=False,
-                )
-                if len(d.columns) > 1:
-                    return d
-            except Exception as exc:
-                erros.append(str(exc))
-    raise ValueError("Não foi possível interpretar o CSV. " + (erros[-1] if erros else ""))
-
-
-def normalizar_nome_coluna(nome):
-    s = unicodedata.normalize("NFKD", str(nome))
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return re.sub(r"[^A-Z0-9]+", "", s.upper())
-
-
-def adaptar_base(bruta):
-    """Mantém todas as colunas originais e cria aliases padronizados para análise."""
-    d = bruta.copy()
-    d.columns = [str(c).strip() for c in d.columns]
-    canonical = {
-        "id":"ID_OS", "codigo":"CODIGO_OS", "status":"STATUS",
-        "tipo_manutencao":"TIPO_MANUTENCAO", "solicitante":"SOLICITANTE",
-        "abertura":"DATA_ABERTURA", "prevista":"DATA_PREVISTA",
-        "unidade":"UNIDADE", "prioridade":"PRIORIDADE", "tipo_falha":"TIPO_FALHA",
-        "finalizacao":"DATA_FINALIZACAO", "sintoma":"SINTOMA",
-        "causa":"CAUSA_DEFEITO", "solucao":"SOLUCAO_DEFEITO",
-        "observacao":"OBSERVACAO_ABERTURA", "plano":"PLANO_MANUTENCAO",
-        "cancelamento":"DATA_CANCELAMENTO",
+    <style>
+    /* ---------- Tema escuro executivo ---------- */
+    :root {
+        --bg: #0B1220; --surface: #111A2E; --surface-2: #16213A;
+        --border: #243049; --text: #E2E8F0; --text-2: #CBD5E1; --muted: #94A3B8;
+        --accent: #60A5FA;
     }
-    reverse = {normalizar_nome_coluna(v): canonical[k] for k, v in COL.items()}
-    friendly = {normalizar_nome_coluna(v): v for v in canonical.values()}
-    for origem in list(d.columns):
-        norm = normalizar_nome_coluna(origem)
-        chave = reverse.get(norm) or friendly.get(norm)
-        if chave and chave not in d.columns:
-            d[chave] = d[origem]
+    .stApp, [data-testid="stAppViewContainer"] { background: var(--bg); color: var(--text); }
+    [data-testid="stHeader"] { background: transparent; }
+    [data-testid="stSidebar"] { background: #0E1628; border-right: 1px solid var(--border); }
+    h1, h2, h3, h4, h5, h6 { color: #F1F5F9 !important; }
+    p, li, label, [data-testid="stWidgetLabel"], [data-testid="stCaptionContainer"] { color: var(--text-2); }
+    hr { border-color: var(--border) !important; }
+    [data-baseweb="input"], [data-baseweb="input"] input, [data-baseweb="select"] > div,
+    [data-baseweb="textarea"], textarea {
+        background-color: var(--surface) !important; color: var(--text) !important; border-color: var(--border) !important;
+    }
+    [data-testid="stExpander"] { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+    [data-testid="stChatMessage"] { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
 
-    for c in DATE_COLS:
-        if c in d.columns:
-            d[c] = pd.to_datetime(d[c].replace("", np.nan), errors="coerce", dayfirst=False)
+    /* ---------- Componentes que ficavam brancos ---------- */
+    button p { color: inherit !important; }
+    [data-testid="stBaseButton-secondary"], [data-testid="stBaseButton-secondaryFormSubmit"],
+    [data-testid="stBaseButton-minimal"], .stDownloadButton button {
+        background: var(--surface-2) !important; color: var(--text) !important; border: 1px solid var(--border) !important;
+    }
+    [data-testid="stBaseButton-secondary"]:hover, [data-testid="stBaseButton-secondaryFormSubmit"]:hover {
+        border-color: var(--accent) !important; color: #fff !important;
+    }
+    [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"] {
+        background: #2563EB !important; color: #fff !important; border: 1px solid #3B82F6 !important;
+    }
+    [data-testid="stAlert"] {
+        background: rgba(96,165,250,.12) !important; border: 1px solid rgba(96,165,250,.30); border-radius: 10px;
+    }
+    [data-testid="stAlert"] * { color: var(--text) !important; }
+    [data-baseweb="select"] * { color: var(--text) !important; }
+    [data-baseweb="popover"], [data-baseweb="popover"] > div, [data-baseweb="menu"], [data-baseweb="popover"] ul {
+        background: var(--surface) !important;
+    }
+    [data-baseweb="popover"] li, [data-baseweb="popover"] li * { color: var(--text) !important; background: transparent !important; }
+    [data-baseweb="popover"] li:hover, [data-baseweb="popover"] li[aria-selected="true"] { background: var(--surface-2) !important; }
+    /* ---------- Botões de navegação (abas) ---------- */
+    /* Barra de abas fixa no topo (não rola com a página) */
+    [data-testid="stHeader"] { background: var(--bg) !important; }
+    .st-key-nav_abas,
+    [data-testid="stLayoutWrapper"]:has(> .st-key-nav_abas),
+    [data-testid="stElementContainer"]:has(> .st-key-nav_abas) {
+        position: sticky; top: 3.75rem; z-index: 999;
+    }
+    .st-key-nav_abas { background: var(--bg); padding: 8px 0 10px; border-bottom: 1px solid var(--border); }
+    .st-key-nav_abas button { min-height: 3.6rem; border-radius: 12px; }
+    .st-key-nav_abas button p, .st-key-nav_abas button span { font-size: 1.1rem !important; font-weight: 700 !important; }
 
-    for c in TEXT_COLS:
-        if c in d.columns:
-            d[c] = d[c].replace("", np.nan).astype("string").str.strip()
+    /* ---------- Setinha do menu lateral (abrir/fechar) ---------- */
+    [data-testid="stSidebarCollapseButton"] button, [data-testid="stExpandSidebarButton"],
+    [data-testid="stExpandSidebarButton"] button, [data-testid="stSidebarCollapsedControl"] button,
+    [data-testid="collapsedControl"] button {
+        background: var(--surface-2) !important; border: 1px solid var(--accent) !important;
+        border-radius: 8px !important; color: #F1F5F9 !important; opacity: 1 !important;
+    }
+    [data-testid="stSidebarCollapseButton"] *, [data-testid="stExpandSidebarButton"] *,
+    [data-testid="stSidebarCollapsedControl"] *, [data-testid="collapsedControl"] * {
+        color: #F1F5F9 !important; fill: #F1F5F9 !important; opacity: 1 !important;
+    }
+    [data-testid="stSidebarCollapseButton"] button:hover, [data-testid="stExpandSidebarButton"]:hover,
+    [data-testid="stSidebarCollapsedControl"] button:hover { background: var(--accent) !important; }
+    [data-testid="stExpander"] summary svg { fill: #F1F5F9 !important; color: #F1F5F9 !important; }
 
-    if "DATA_ABERTURA" in d.columns:
-        d["ANO"] = d["DATA_ABERTURA"].dt.year
-        d["MES"] = d["DATA_ABERTURA"].dt.month
-        d["ANO_MES"] = d["DATA_ABERTURA"].dt.to_period("M").astype("string")
-    if "DATA_ABERTURA" in d.columns and "DATA_FINALIZACAO" in d.columns:
-        dur = (d["DATA_FINALIZACAO"] - d["DATA_ABERTURA"]).dt.total_seconds() / 86400
-        d["TEMPO_ATENDIMENTO_DIAS"] = dur.where(dur >= 0)
-    else:
-        d["TEMPO_ATENDIMENTO_DIAS"] = np.nan
+    /* ---------- Tabelas em Markdown (respostas do chat e relatórios) ---------- */
+    [data-testid="stMarkdownContainer"] table { border-collapse: collapse; background: var(--surface); }
+    [data-testid="stMarkdownContainer"] th, [data-testid="stMarkdownContainer"] td {
+        color: var(--text) !important; background: transparent !important;
+        border: 1px solid #334155 !important; padding: 8px 12px !important;
+    }
+    [data-testid="stMarkdownContainer"] thead th {
+        background: var(--surface-2) !important; color: #F1F5F9 !important; font-weight: 700;
+    }
+    [data-testid="stMarkdownContainer"] tbody tr:nth-child(even) td { background: rgba(255,255,255,.03) !important; }
 
-    if "STATUS" in d.columns:
-        def grupo_status(x):
-            t = normalizar_nome_coluna(x)
-            if any(k in t for k in ["FINALIZ", "CONCLUID", "FECHAD", "ENCERRAD"]):
-                return "Concluídas"
-            if "CANCEL" in t:
-                return "Canceladas"
-            if any(k in t for k in ["PROGRAM", "PLANEJ"]):
-                return "Programadas"
-            return "Pendentes / Abertas"
-        d["STATUS_GRUPO"] = d["STATUS"].map(grupo_status)
-    else:
-        d["STATUS_GRUPO"] = "Não informado"
+    input::placeholder, textarea::placeholder { color: #7C8AA5 !important; }
+    [data-testid="stFileUploaderDropzone"] { background: var(--surface) !important; border: 1px dashed var(--border) !important; }
+    [data-testid="stFileUploaderDropzone"] * { color: var(--text-2) !important; }
+    [data-testid="stForm"] { border-color: var(--border) !important; }
+    [data-testid="stExpander"] summary, [data-testid="stExpander"] summary * { color: var(--text) !important; }
+    code { background: var(--surface-2) !important; color: #BFDBFE !important; }
 
-    texto_cols = [c for c in ["TIPO_FALHA","SINTOMA","CAUSA_DEFEITO","SOLUCAO_DEFEITO",
-                              "OBSERVACAO_ABERTURA","PLANO_MANUTENCAO"] if c in d.columns]
-    d["TEXTO_BUSCA"] = d[texto_cols].fillna("").astype(str).agg(" ".join, axis=1).str.lower()
-    d["CATEGORIA_NLP"] = classificar_categoria(d)
-    return d
+    /* ---------- Cabeçalho da página ---------- */
+    .main-header { font-size: 2.2rem; color: #F1F5F9; font-weight: 700; margin-bottom: 0px; letter-spacing: -.01em; }
+    .sub-header  { font-size: 1.1rem; color: var(--muted); margin-bottom: 20px; }
+
+    /* ---------- Faixa executiva (hero) ---------- */
+    .hero {
+        background: linear-gradient(135deg, #0F2A5C 0%, #1D4ED8 100%);
+        padding: 22px 28px; border-radius: 14px; color: #fff;
+        display: flex; justify-content: space-between; align-items: center; gap: 16px;
+        margin-bottom: 18px; border: 1px solid rgba(96,165,250,.35);
+        box-shadow: 0 6px 22px rgba(0,0,0,.45);
+    }
+    .hero-title { font-size: 1.6rem; font-weight: 700; line-height: 1.2; }
+    .hero-sub   { font-size: .95rem; opacity: .85; margin-top: 4px; }
+    .hero-badge {
+        background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.35);
+        padding: 8px 16px; border-radius: 999px; font-weight: 600; white-space: nowrap;
+    }
+
+    /* ---------- Cards de KPI ---------- */
+    .kpi-card {
+        background: var(--surface); border: 1px solid var(--border); border-left: 5px solid var(--accent);
+        border-radius: 12px; padding: 14px 16px; height: 100%;
+        box-shadow: 0 2px 8px rgba(0,0,0,.35);
+        transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+    }
+    .kpi-card:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgba(0,0,0,.5); background: var(--surface-2); }
+    .kpi-title { font-size: .72rem; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+    .kpi-value { font-size: 1.65rem; font-weight: 700; margin: 4px 0 2px; line-height: 1.15; }
+    .kpi-sub   { font-size: .78rem; color: var(--muted); min-height: 1.1em; }
+    .kpi-delta { font-weight: 600; margin-left: 4px; }
+
+    /* ---------- Seções e títulos de gráficos ---------- */
+    .section-title {
+        font-size: 1.05rem; font-weight: 700; color: #F1F5F9;
+        margin: 28px 0 6px; padding-bottom: 6px; border-bottom: 2px solid var(--border);
+    }
+    .chart-title { font-size: 1.25rem; font-weight: 700; color: var(--text); margin: 8px 0 0; }
+    .chart-note  { font-size: .95rem; color: #7C8AA5; margin: 0 0 4px; }
+
+    /* ---------- Destaques automáticos ---------- */
+    .insights { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 4px; }
+    .chip {
+        background: rgba(96,165,250,.12); border: 1px solid rgba(96,165,250,.35); color: #BFDBFE;
+        padding: 6px 12px; border-radius: 999px; font-size: .82rem;
+    }
+
+    /* ---------- Barra lateral compacta ---------- */
+    [data-testid="stSidebar"] > div:first-child {
+        height: 100vh; padding-top: 0.5rem; padding-bottom: 0.5rem;
+        display: flex; flex-direction: column; justify-content: flex-start;
+    }
+    [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.2rem !important; }
+    [data-testid="stSidebar"] hr { margin-top: 0.4rem !important; margin-bottom: 0.4rem !important; }
+
+    footer { visibility: hidden; }
+
+    /* ---------- Responsivo ---------- */
+    @media (max-width: 768px) {
+        .main-header { font-size: 1.5rem !important; }
+        .sub-header  { font-size: 1rem !important; margin-bottom: 10px; }
+        .hero { flex-direction: column; align-items: flex-start; }
+        .hero-title { font-size: 1.25rem; }
+        .kpi-value { font-size: 1.35rem; }
+        h1 { font-size: 1.5rem !important; }
+        h2 { font-size: 1.25rem !important; }
+        h3 { font-size: 1.1rem !important; }
+        [data-testid="stHorizontalBlock"] { flex-direction: column !important; }
+        .stSelectbox, .stTextInput, .stFileUploader { width: 100% !important; }
+        .stDataFrame { width: 100% !important; overflow-x: auto !important; }
+    }
+    </style>
+""", unsafe_allow_html=True)
+# ==========================================
+# SISTEMA DE LOGIN MÚLTIPLO (CAIXA REDUZIDA)
+# ==========================================
+ARQ_SENHAS = "senhas_usuarios.json"   # fallback local (some quando o Streamlit Cloud reinicia/redeploya)
+MIN_SENHA = 8
 
 
-def classificar_categoria(d):
-    """Classificação por regras sobre os campos descritivos disponíveis."""
-    texto = d.get("TEXTO_BUSCA", pd.Series("", index=d.index)).fillna("").str.lower()
-    regras = [
-        ("Hidráulica / Saneamento", ["agua","vazamento","torneira","tubul","esgoto","bomba d'agua","ralo"]),
-        ("Elétrica", ["eletric","lampada","ilumin","tomada","disjuntor","energia","fio","cabo"]),
-        ("Climatização / Refrigeração", ["ar condicionado","climat","refrig","compressor","evaporadora"]),
-        ("Civil / Edificações", ["parede","piso","telhado","infiltra","porta","janela","alvenaria","forro"]),
-        ("Pintura / Acabamento", ["pintura","tinta","gesso","mofo","massa corrida"]),
-        ("Mecânica", ["motor","rolamento","correia","engrenagem","mecan"]),
-        ("Equipamentos", ["equipamento","impressora","computador","projetor","televisao"]),
-        ("Prevenção e Incêndio", ["extintor","hidrante","incendio","sprinkler"]),
-        ("Telecomunicações / TI", ["internet","wifi","rede","camera","cftv","telefon"]),
-        ("Mobiliário", ["cadeira","mesa","armario","mobiliario","gaveta"]),
-        ("Limpeza / Conservação", ["limpeza","higien","dedet","praga","residuo"]),
-    ]
-    resultado = pd.Series("Outros / Diversos", index=d.index, dtype="object")
-    for categoria, termos in regras:
-        mask = texto.apply(lambda t: any(x in t for x in termos)) & (resultado == "Outros / Diversos")
-        resultado.loc[mask] = categoria
-    return resultado
-
-
-@st.cache_data(show_spinner=False)
-def carregar_csv_bytes(conteudo):
-    d = ler_csv(io.BytesIO(conteudo))
-    return adaptar_base(d)
-
-
-# ---------------------------------------------------------------------
-# UTILITÁRIOS
-# ---------------------------------------------------------------------
-def moeda(v):
+# --- Armazenamento persistente das senhas (somente hash) num repositório PRIVADO do GitHub ---
+# Configure em .streamlit/secrets.toml (ou em Settings > Secrets no Streamlit Cloud):
+#   [SENHAS_STORAGE]
+#   github_token = "ghp_xxx"            # token com permissão Contents: Read and write
+#   repo         = "usuario/app-senhas" # repositório PRIVADO, DIFERENTE do repo do app
+#   path         = "senhas_usuarios.json"
+#   branch       = "main"
+def _cfg_remoto():
     try:
-        return ("R$ {:,.2f}".format(float(v))).replace(",", "X").replace(".", ",").replace("X", ".")
+        if hasattr(st, "secrets") and "SENHAS_STORAGE" in st.secrets:
+            cfg = dict(st.secrets["SENHAS_STORAGE"])
+            if cfg.get("github_token") and cfg.get("repo"):
+                return cfg
+    except Exception:
+        pass
+    return None
+
+
+def _gh_request(metodo, cfg, **kw):
+    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg.get('path', ARQ_SENHAS)}"
+    headers = {
+        "Authorization": f"Bearer {cfg['github_token']}",
+        "Accept": "application/vnd.github+json",
+    }
+    return requests.request(metodo, url, headers=headers, timeout=15, **kw)
+
+
+def _gh_ler(cfg):
+    """Retorna (dados, sha). Arquivo inexistente -> ({}, None). Qualquer outra falha levanta erro
+    (nunca devolve {} em caso de falha, para não reabilitar as senhas iniciais por engano)."""
+    r = _gh_request("GET", cfg, params={"ref": cfg.get("branch", "main")})
+    if r.status_code == 404:
+        return {}, None
+    if r.status_code != 200:
+        raise RuntimeError(f"GitHub respondeu {r.status_code} ao ler as senhas.")
+    j = r.json()
+    texto = base64.b64decode(j["content"]).decode("utf-8").strip()
+    return (json.loads(texto) if texto else {}), j["sha"]
+
+
+def _gh_gravar(cfg, dados):
+    conteudo = base64.b64encode(
+        json.dumps(dados, ensure_ascii=False, indent=2).encode("utf-8")
+    ).decode("ascii")
+    for tentativa in range(2):
+        _, sha = _gh_ler(cfg)
+        corpo = {
+            "message": "Atualiza senhas de usuários",
+            "content": conteudo,
+            "branch": cfg.get("branch", "main"),
+        }
+        if sha:
+            corpo["sha"] = sha
+        r = _gh_request("PUT", cfg, json=corpo)
+        if r.status_code in (200, 201):
+            return
+        if r.status_code in (409, 422) and tentativa == 0:
+            continue  # alguém gravou ao mesmo tempo; relê o sha e tenta de novo
+        raise RuntimeError(f"GitHub respondeu {r.status_code} ao gravar as senhas.")
+
+
+def _hash_senha(senha, salt=None):
+    salt = salt or _pysecrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), bytes.fromhex(salt), 200_000).hex()
+    return {"salt": salt, "hash": h}
+
+
+def _ler_senhas():
+    cfg = _cfg_remoto()
+    if cfg:
+        return _gh_ler(cfg)[0]
+    try:
+        with open(ARQ_SENHAS, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _gravar_senhas(dados):
+    cfg = _cfg_remoto()
+    if cfg:
+        _gh_gravar(cfg, dados)
+        return
+    tmp = ARQ_SENHAS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(dados, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, ARQ_SENHAS)
+
+
+def _senhas_iniciais():
+    try:
+        if hasattr(st, "secrets") and "SENHA_APP" in st.secrets:
+            return dict(st.secrets["SENHA_APP"])
+    except Exception:
+        pass
+    return {}
+
+
+def _conferir_login(usuario, senha):
+    """Retorna (ok, primeiro_acesso). Quem já definiu senha pessoal só entra com ela;
+    a senha inicial do secrets vale apenas até a primeira troca."""
+    salvas = _ler_senhas()
+    if usuario in salvas:
+        reg = salvas[usuario]
+        calc = hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), bytes.fromhex(reg["salt"]), 200_000).hex()
+        return hmac.compare_digest(calc, reg["hash"]), False
+    iniciais = _senhas_iniciais()
+    if usuario in iniciais:
+        return hmac.compare_digest(str(senha), str(iniciais[usuario])), True
+    return False, False
+
+
+def _definir_nova_senha(usuario, nova, confirmacao):
+    """Valida e grava a nova senha. Retorna mensagem de erro, ou None se deu certo."""
+    if len(nova) < MIN_SENHA:
+        return f"A senha deve ter pelo menos {MIN_SENHA} caracteres."
+    if nova != confirmacao:
+        return "A confirmação não confere com a nova senha."
+    if hmac.compare_digest(nova, str(_senhas_iniciais().get(usuario, "\0"))):
+        return "A nova senha não pode ser igual à senha inicial."
+    try:
+        dados = _ler_senhas()
+        dados[usuario] = _hash_senha(nova)
+        _gravar_senhas(dados)
+    except Exception as e:
+        return f"Não foi possível salvar a nova senha: {e}"
+    return None
+
+
+def verificar_autenticacao():
+    if "autenticado" not in st.session_state:
+        st.session_state.autenticado = False
+        st.session_state.usuario_atual = ""
+    if "precisa_trocar_senha" not in st.session_state:
+        st.session_state.precisa_trocar_senha = False
+
+    # --- Primeiro acesso: troca de senha obrigatória antes de liberar o painel ---
+    if st.session_state.autenticado and st.session_state.precisa_trocar_senha:
+        _, col_centro, _ = st.columns([1, 1.2, 1])
+        with col_centro:
+            st.markdown("## 🔑 Defina sua senha")
+            st.info("Este é o seu primeiro acesso. Crie uma senha pessoal para continuar.")
+            with st.form("form_troca_senha"):
+                nova = st.text_input(f"Nova senha (mínimo {MIN_SENHA} caracteres)", type="password")
+                conf = st.text_input("Confirme a nova senha", type="password")
+                salvar = st.form_submit_button("Salvar e entrar", use_container_width=True)
+                if salvar:
+                    erro = _definir_nova_senha(st.session_state.usuario_atual, nova, conf)
+                    if erro:
+                        st.error(f"❌ {erro}")
+                    else:
+                        st.session_state.precisa_trocar_senha = False
+                        st.rerun()
+            if st.button("Cancelar e sair", key="cancelar_troca"):
+                st.session_state.autenticado = False
+                st.session_state.usuario_atual = ""
+                st.session_state.precisa_trocar_senha = False
+                st.rerun()
+        return False
+
+    if not st.session_state.autenticado:
+        col_esq, col_centro, col_dir = st.columns([1, 1.2, 1])
+
+        with col_centro:
+            st.markdown("## 🔐 Autenticação")
+            st.markdown("Insira suas credenciais para acessar o painel.")
+
+            with st.form("form_login"):
+                usuario_input = st.text_input("Usuário").strip()
+                senha_input = st.text_input("Senha", type="password")
+                submit = st.form_submit_button("Entrar", use_container_width=True)
+
+                if submit:
+                    try:
+                        ok, primeiro_acesso = _conferir_login(usuario_input, senha_input)
+                    except Exception as e:
+                        st.error(f"❌ Não foi possível consultar as senhas salvas: {e}")
+                        return False
+                    if ok:
+                        st.session_state.autenticado = True
+                        st.session_state.usuario_atual = usuario_input
+                        st.session_state.precisa_trocar_senha = primeiro_acesso
+                        st.rerun()
+                    else:
+                        st.error("❌ Usuário ou senha incorretos.")
+        return False
+    return True
+
+
+if not verificar_autenticacao():
+    st.stop()
+
+# ==========================================
+# FONTE DE DADOS: OrdemServico.csv (BASE ÚNICA PARA TODAS AS UNIDADES)
+# ==========================================
+ARQUIVO_PADRAO = "OrdemServico.csv"
+CACHE_TTL = 1800
+VISAO_GERAL = "VISÃO GERAL"
+
+# nome interno do app  ->  nome da coluna no CSV (sem o prefixo OrdemServico[Column1. ... ])
+COLUNAS_CSV = {
+    "ID": "idOrdemServico",
+    "CÓDIGO": "codigoOrdemServio",
+    "STATUS": "status",
+    "TIPO DE MANUTENÇÃO": "tipoManutencao",
+    "SOLICITANTE": "solicitante",
+    "ABERTO EM": "dataAbertura",
+    "EXEC. PREVISTA": "dataExecucaoPrevista",
+    "UNIDADE": "unidade",
+    "PRIORIDADE": "prioridade",
+    "TIPO DE FALHA": "tipoFalha",
+    "FINALIZAÇÃO": "dataFinalizacao",
+    "SINTOMA": "sintoma",
+    "CAUSA DO DEFEITO": "causaDefeito",
+    "SOLUÇÃO DO DEFEITO": "solucaoDefeito",
+    "OBSERVAÇÃO ABERTURA": "observacaoAbertura",
+    "PLANO DE MANUTENÇÃO": "nomePlanoManutencao",
+    "CANCELADO EM": "dataCancelamento",
+}
+PREFIXO_CSV = "OrdemServico[Column1."
+COLUNAS_OBRIGATORIAS = ["STATUS", "ABERTO EM", "UNIDADE", "TIPO DE MANUTENÇÃO"]
+COLUNAS_DATA = ["ABERTO EM", "EXEC. PREVISTA", "FINALIZAÇÃO", "CANCELADO EM"]
+COLUNAS_TEXTO = ["STATUS", "TIPO DE MANUTENÇÃO", "SOLICITANTE", "UNIDADE", "PRIORIDADE", "TIPO DE FALHA",
+                 "SINTOMA", "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA",
+                 "PLANO DE MANUTENÇÃO"]
+
+# Se quiser juntar nomes de unidade diferentes numa só, preencha aqui. Ex.:
+#   UNIDADE_ALIAS = {"HOTEL ESCOLA - SENAC - BARREIRA ROXA": "HOTEL"}
+UNIDADE_ALIAS = {}
+
+# Colunas de custo são OPCIONAIS (o CSV atual não as possui). Se existirem, os gráficos de custo aparecem.
+ALIAS_EXTRAS = {
+    "codigoordemservico": "CÓDIGO",
+    "custocommateriais": "CUSTO COM MATERIAIS", "customateriais": "CUSTO COM MATERIAIS",
+    "maodeobraexterna": "MÃO DE OBRA EXTERNA", "customaodeobraexterna": "MÃO DE OBRA EXTERNA",
+    "customaoobraexterna": "MÃO DE OBRA EXTERNA",
+}
+
+def _norm(txt) -> str:
+    """minúsculas e sem acentos (para 'manutenção' casar com 'manutencao')."""
+    t = unicodedata.normalize("NFKD", str(txt))
+    return "".join(ch for ch in t if not unicodedata.combining(ch)).lower().strip()
+
+def formatar_moeda_br(valor):
+    try:
+        val_str = f"{float(valor):,.2f}"
+        val_str = val_str.replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"R$ {val_str}"
     except Exception:
         return "R$ 0,00"
 
+def limpar_coluna_monetaria(serie):
+    if serie is None:
+        return pd.Series([0.0])
 
-def col_existe(d, c):
-    return c in d.columns and d[c].notna().any()
+    if serie.dtype in ['float64', 'int64']:
+        return serie.fillna(0.0)
 
+    def converter_valor(val):
+        if pd.isna(val):
+            return 0.0
+        val_str = str(val).strip()
+        val_limpo = re.sub(r'[^\d,.-]', '', val_str)
+        if not val_limpo or val_limpo in ['-', '.', ',']:
+            return 0.0
 
-def aplicar_filtros(d, unidades, periodo, status, prioridade, tipo):
-    x = d.copy()
-    if "UNIDADE" in x.columns and unidades:
-        x = x[x["UNIDADE"].astype(str).isin(unidades)]
-    if periodo and len(periodo) == 2 and "DATA_ABERTURA" in x.columns:
-        ini, fim = pd.Timestamp(periodo[0]), pd.Timestamp(periodo[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
-        x = x[x["DATA_ABERTURA"].between(ini, fim) | x["DATA_ABERTURA"].isna()]
-    if status != "Todas" and "STATUS_GRUPO" in x.columns:
-        x = x[x["STATUS_GRUPO"] == status]
-    if prioridade != "Todas" and "PRIORIDADE" in x.columns:
-        x = x[x["PRIORIDADE"].astype(str) == prioridade]
-    if tipo != "Todos" and "TIPO_MANUTENCAO" in x.columns:
-        x = x[x["TIPO_MANUTENCAO"].astype(str) == tipo]
-    return x
+        try:
+            if '.' in val_limpo and ',' in val_limpo:
+                val_limpo = val_limpo.replace('.', '').replace(',', '.')
+            elif ',' in val_limpo:
+                val_limpo = val_limpo.replace(',', '.')
+            return float(val_limpo)
+        except Exception:
+            return 0.0
 
-
-def tabela_download(d, nome):
-    return st.download_button(
-        "⬇️ Exportar CSV",
-        d.to_csv(index=False, sep=";", decimal=",", encoding="utf-8-sig").encode("utf-8-sig"),
-        file_name=nome, mime="text/csv", use_container_width=True,
-    )
+    return serie.apply(converter_valor).astype(float).fillna(0.0)
 
 
-def chart_layout(fig, height=360):
-    fig.update_layout(
-        height=height, paper_bgcolor="#111A2E", plot_bgcolor="#111A2E",
-        font_color="#E2E8F0", margin=dict(l=20,r=20,t=45,b=35),
-        legend=dict(bgcolor="rgba(0,0,0,0)"),
-    )
-    fig.update_xaxes(gridcolor="#243049")
-    fig.update_yaxes(gridcolor="#243049")
-    return fig
+
+def _chave(txt) -> str:
+    return re.sub(r"[^a-z0-9]", "", _norm(txt))
 
 
-def contexto_ia(d, max_rows=100):
-    """Resumo numérico e amostra de registros para limitar o contexto enviado ao LLM."""
-    p = [f"Total de registros filtrados: {len(d)}"]
-    for c, rotulo in [
-        ("UNIDADE","Unidades"),("STATUS","Status originais"),("STATUS_GRUPO","Grupos de status"),
-        ("PRIORIDADE","Prioridades"),("TIPO_MANUTENCAO","Tipos de manutenção"),
-        ("TIPO_FALHA","Tipos de falha"),("SINTOMA","Sintomas"),("CAUSA_DEFEITO","Causas"),
-        ("SOLUCAO_DEFEITO","Soluções"),("CATEGORIA_NLP","Categorias NLP"),
-    ]:
-        if c in d.columns:
-            p.append(f"{rotulo}: {d[c].value_counts(dropna=False).head(12).to_dict()}")
-    if "DATA_ABERTURA" in d.columns and d["DATA_ABERTURA"].notna().any():
-        p.append(f"Período: {d['DATA_ABERTURA'].min()} a {d['DATA_ABERTURA'].max()}")
-    if "TEMPO_ATENDIMENTO_DIAS" in d.columns:
-        p.append(f"Tempo médio abertura-finalização (dias): {d['TEMPO_ATENDIMENTO_DIAS'].mean():.2f}")
-    campos = [c for c in ["CODIGO_OS","UNIDADE","STATUS","PRIORIDADE","TIPO_FALHA",
-                          "SINTOMA","CAUSA_DEFEITO","SOLUCAO_DEFEITO","OBSERVACAO_ABERTURA"]
-              if c in d.columns]
-    amostra = d[campos].head(max_rows).fillna("").to_dict(orient="records") if campos else []
-    p.append("Amostra de OS (máximo 100): " + str(amostra))
+MAPA_COLUNAS = {}
+for _canon, _orig in COLUNAS_CSV.items():
+    MAPA_COLUNAS[_chave(_orig)] = _canon
+    MAPA_COLUNAS[_chave(_canon)] = _canon
+MAPA_COLUNAS.update(ALIAS_EXTRAS)
+
+
+def _nome_coluna_csv(c) -> str:
+    """'OrdemServico[Column1.status]' -> 'status' (também aceita nomes simples)."""
+    c = str(c).strip().lstrip("\ufeff")
+    m = re.search(r"\[(?:[^\].]*\.)?([^\]]+)\]\s*$", c)
+    return m.group(1).strip() if m else c
+
+
+def grupo_status(s):
+    s = _norm(s)
+    if any(t in s for t in ["conclu", "fechad", "encerrad", "finaliz"]):
+        return "Concluídas"
+    if "cancel" in s:
+        return "Canceladas"
+    if any(t in s for t in ["program", "planejad"]):
+        return "Programadas"
+    return "Pendentes / Abertas"   # PENDENTE, EM_ESPERA, EM_EXECUCAO ...
+
+
+def _limpar_texto(serie):
+    s = serie.astype(str).str.strip()
+    return s.where(~s.str.upper().isin(["", "N/A", "NAN", "NONE", "NAT", "NULL"]))
+
+
+def _parse_data(serie):
+    """Datas do CSV vêm em ISO (2026-01-21T16:11:39 ou com milissegundos); cai para dd/mm/aaaa se preciso."""
+    if pd.api.types.is_datetime64_any_dtype(serie):
+        return serie
+    s = _limpar_texto(serie)
+    r = pd.to_datetime(s, errors="coerce", format="ISO8601")
+    falta = r.isna() & s.notna()
+    if falta.any():
+        r2 = pd.to_datetime(s[falta], errors="coerce", dayfirst=True, format="mixed")
+        r = r.where(~falta, r2)
+    return r
+
+
+def _decodificar(conteudo: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "cp1252"):
+        try:
+            return conteudo.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return conteudo.decode("latin-1", errors="replace")
+
+
+def ler_arquivo_os(conteudo: bytes, nome: str = "") -> pd.DataFrame:
+    """Lê CSV (vírgula, ponto e vírgula ou tab) ou Excel, tudo como texto (a tipagem é feita depois)."""
+    if nome.lower().endswith((".xlsx", ".xls")) or conteudo[:2] == b"PK":
+        return pd.read_excel(io.BytesIO(conteudo))
+    texto = _decodificar(conteudo)
+    primeira = texto.split("\n", 1)[0]
+    sep = max([",", ";", "\t"], key=primeira.count)
+    return pd.read_csv(io.StringIO(texto), sep=sep, dtype=str)
+
+
+def caminho_local_existente():
+    pastas = []
+    try:
+        pastas.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+    pastas.append(os.getcwd())
+    for p in pastas:
+        c = os.path.join(p, ARQUIVO_PADRAO)
+        if os.path.exists(c):
+            return c
+    return None
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Carregando a base de OS...")
+def carregar_base(url, arquivo_bytes, nome_arquivo, caminho_local, mtime):
+    """Retorna (df_bruto, origem, erro). Não usa st.* (roda dentro do cache)."""
+    try:
+        if arquivo_bytes is not None:
+            return ler_arquivo_os(arquivo_bytes, nome_arquivo), f"arquivo enviado ({nome_arquivo})", None
+        if url:
+            link = url
+            if "?" in link and "download=1" not in link:
+                link += "&download=1"
+            elif "?" not in link:
+                link += "?download=1"
+            resp = requests.get(link, headers={"User-Agent": "Mozilla/5.0"}, timeout=90)
+            if resp.status_code != 200:
+                return None, "", f"Erro HTTP {resp.status_code} ao baixar a base (secrets: BASE_OS_URL)."
+            return ler_arquivo_os(resp.content, link.split("?")[0]), "link remoto (BASE_OS_URL)", None
+        if caminho_local:
+            with open(caminho_local, "rb") as f:
+                return ler_arquivo_os(f.read(), caminho_local), f"arquivo local ({os.path.basename(caminho_local)})", None
+        return None, "", (f"Nenhuma base encontrada. Coloque `{ARQUIVO_PADRAO}` na pasta do app, configure "
+                          f"`BASE_OS_URL` em secrets ou envie o arquivo pela barra lateral.")
+    except Exception as e:
+        return None, "", f"Falha ao ler a base: {e}"
+
+
+def padronizar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
+    """Renomeia as colunas OrdemServico[Column1.xxx] para os nomes internos e converte os tipos."""
+    d = df_bruto.copy()
+    ren, usados = {}, set()
+    for c in d.columns:
+        base = _nome_coluna_csv(c)
+        canon = MAPA_COLUNAS.get(_chave(base))
+        if canon and canon not in usados:
+            ren[c] = canon
+            usados.add(canon)
+        else:
+            ren[c] = base.upper()
+    d = d.rename(columns=ren)
+
+    faltando = [c for c in COLUNAS_OBRIGATORIAS if c not in d.columns]
+    if faltando:
+        esperado = ", ".join(f"{PREFIXO_CSV}{COLUNAS_CSV[c]}]" for c in faltando)
+        raise ValueError(f"colunas obrigatórias ausentes: {esperado}. Colunas encontradas: {list(df_bruto.columns)}")
+
+    for c in COLUNAS_CSV:
+        if c not in d.columns:
+            d[c] = pd.NaT if c in COLUNAS_DATA else np.nan
+
+    for c in COLUNAS_TEXTO:
+        d[c] = _limpar_texto(d[c])
+    for c in ["STATUS", "TIPO DE MANUTENÇÃO", "UNIDADE", "PRIORIDADE"]:
+        d[c] = d[c].str.upper()
+    d["UNIDADE"] = d["UNIDADE"].map(lambda x: UNIDADE_ALIAS.get(x, x) if isinstance(x, str) else x)
+    d["UNIDADE"] = d["UNIDADE"].fillna("SEM UNIDADE")
+    d["STATUS"] = d["STATUS"].fillna("NÃO INFORMADO")
+    d["TIPO DE MANUTENÇÃO"] = d["TIPO DE MANUTENÇÃO"].fillna("NÃO INFORMADO")
+
+    for c in COLUNAS_DATA:
+        d[c] = _parse_data(d[c])
+    for c in ["ID", "CÓDIGO"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce").astype("Int64")
+
+    d["CUSTO_MAT"] = (limpar_coluna_monetaria(d["CUSTO COM MATERIAIS"]).values
+                      if "CUSTO COM MATERIAIS" in d.columns else 0.0)
+    d["CUSTO_MOE"] = (limpar_coluna_monetaria(d["MÃO DE OBRA EXTERNA"]).values
+                      if "MÃO DE OBRA EXTERNA" in d.columns else 0.0)
+    d["CUSTO_TOT"] = d["CUSTO_MAT"] + d["CUSTO_MOE"]
+    return d
+
+
+# ==========================================
+# MÓDULO DE NLP & CLASSIFICAÇÃO DE TEXTO
+# ==========================================
+# Regras de classificação (categoria, palavras-chave) — a 1ª categoria que casar vence
+REGRAS_NLP = [
+    ("Hidráulica / Saneamento", [
+        "vazamento", "vazando", "vaza", "água", "agua", "cano", "tubulação", "tubulacao", "tubo", "esgoto",
+        "ralo", "torneira", "registro", "válvula", "valvula", "hydra", "descarga", "bacia sanitária",
+        "vaso sanitário", "vaso sanitario", "pia", "chuveiro", "bebedouro", "caixa d'água", "caixa dagua",
+        "reservatório", "reservatorio", "caixa dagua", "bomba d'água", "bomba dagua", "boia",
+        "boia de nível", "pressão da água", "pressao da agua", "entupimento", "entupido",
+        "infiltração hidráulica", "infiltracao hidraulica"]),
+    ("Elétrica", [
+        "lâmpada", "lampada", "iluminação", "iluminacao", "luminária", "luminaria", "tomada", "interruptor",
+        "disjuntor", "quadro elétrico", "quadro eletrico", "painel elétrico", "painel eletrico", "fio",
+        "cabo elétrico", "cabo eletrico", "curto circuito", "curto-circuito", "falta de energia",
+        "sem energia", "queda de energia", "energia elétrica", "energia eletrica", "contator", "relé",
+        "rele", "fusível", "fusivel", "barramento", "aterramento", "dr", "dps", "inversor",
+        "distribuição elétrica", "distribuicao eletrica", "subestação", "transformador", "poste", "cabo pp"]),
+    ("Climatização / Refrigeração", [
+        "ar condicionado", "ar-condicionado", "split", "cassete", "vrf", "vrv", "climatização",
+        "climatizacao", "refrigeração", "refrigeracao", "evaporadora", "condensadora", "compressor",
+        "gás refrigerante", "gas refrigerante", "fluido refrigerante", "serpentina", "filtro do ar",
+        "filtro de ar", "temperatura do ambiente", "não gela", "nao gela", "não refrigera", "nao refrigera",
+        "geladeira", "freezer", "frigobar", "bebedouro refrigerado", "ventilador", "exaustor", "exaustão",
+        "exaustao"]),
+    ("Civil / Edificações", [
+        "parede", "reboco", "alvenaria", "argamassa", "cimento", "concreto", "piso", "revestimento",
+        "cerâmica", "ceramica", "azulejo", "forro", "teto", "telhado", "cobertura", "calha", "rufo",
+        "fachada", "infiltração", "infiltracao", "trinca", "rachadura", "fissura", "porta", "janela",
+        "batente", "fechadura", "dobradiça", "dobradica", "vidro", "umidade", "espelho", "divisória",
+        "divisoria", "drywall", "granito", "mármore", "marcenaria", "carpintaria", "serralheria"]),
+    ("Pintura / acabamento", [
+        "acabamento", "tinta", "massa corrida", "massa acrílica", "pintura", "textura", "gesso", "mofo"]),
+    ("Mecânica", [
+        "motor", "redutor", "engrenagem", "rolamento", "correia", "polia", "eixo", "acoplamento", "bucha",
+        "mancal", "corrente mecânica", "lubrificação", "lubrificante", "graxa", "óleo", "oleo",
+        "vibração mecânica", "vibracao mecanica", "desgaste mecânico", "desgaste mecanico", "mecânica",
+        "mecanica", "pneumática", "pneumatica", "compressor de ar", "cilindro pneumático", "atuador",
+        "válvula pneumática", "valvula pneumatica"]),
+    ("Equipamentos", [
+        "equipamento", "máquina", "maquina", "forno", "microondas", "micro-ondas", "cafeteira",
+        "liquidificador", "televisão", "televisao", "tv", "projetor", "datashow", "impressora", "scanner",
+        "computador", "monitor", "notebook", "desktop", "equipamento de cozinha", "equipamento industrial",
+        "equipamento técnico", "equipamento tecnico"]),
+    ("Elevadores / Transporte Vertical", [
+        "elevador", "elevadores", "cabina", "cabine do elevador", "porta do elevador", "comando do elevador",
+        "painel do elevador", "nivelamento do elevador", "ascensor", "plataforma elevatória",
+        "plataforma elevatoria"]),
+    ("Prevenção e Combate a Incêndio", [
+        "extintor", "hidrante", "sprinkler", "sprinklers", "alarme de incêndio", "alarme de incendio",
+        "detector de fumaça", "detector de fumaca", "central de incêndio", "central de incendio",
+        "mangueira de incêndio", "mangueira de incendio", "brigada", "bomba de incêndio",
+        "bomba de incendio", "sistema de incêndio", "sistema de incendio", "porta corta-fogo",
+        "porta corta fogo", "iluminação de emergência", "iluminacao de emergencia", "saída de emergência",
+        "saida de emergencia"]),
+    ("SPDA / Aterramento", [
+        "spda", "para-raios", "para raios", "pára-raios", "captor", "descida do spda",
+        "malha de aterramento", "malha de terra", "haste de aterramento", "aterramento predial",
+        "equipotencialização", "equipotencializacao", "dps", "proteção contra descargas",
+        "descarga atmosférica", "descarga atmosferica"]),
+    ("Telecomunicações / TI", [
+        "internet", "wi-fi", "wifi", "rede", "cabeamento estruturado", "cabo de rede", "ponto de rede",
+        "rack", "switch", "roteador", "access point", "ap", "fibra óptica", "fibra optica", "conector rj45",
+        "patch panel", "telefonia", "telefone", "ramal", "cftv", "câmera", "camera", "controle de acesso",
+        "catraca", "interfone"]),
+    ("Gás / GLP", [
+        "gás", "gas", "glp", "gn", "botijão", "botijao", "central de gás", "central de gas",
+        "tubulação de gás", "tubulacao de gas", "vazamento de gás", "vazamento de gas", "regulador de gás",
+        "regulador de gas"]),
+    ("Cozinha / Gastronomia", [
+        "cozinha industrial", "fogão industrial", "fogao industrial", "forno industrial", "coifa",
+        "exaustão de cozinha", "exaustao de cozinha", "fritadeira", "chapa", "caldeirão", "caldeirao",
+        "câmara fria", "camara fria", "bancada refrigerada", "processador de alimentos",
+        "lavadora de louças", "lavadora de loucas"]),
+    ("Piscina / Tratamento de Água", [
+        "piscina", "casa de máquinas da piscina", "casa de maquinas da piscina", "filtro da piscina",
+        "bomba da piscina", "clorador", "dosador de cloro", "tratamento da piscina", "aspiração da piscina",
+        "aspiracao da piscina"]),
+    ("Paisagismo / Áreas Externas", [
+        "jardim", "jardinagem", "grama", "gramado", "árvore", "arvore", "poda", "paisagismo", "canteiro",
+        "irrigação", "irrigacao", "plantio", "mato", "vegetação", "vegetacao"]),
+    ("Limpeza / Conservação", [
+        "limpeza", "higienização", "higienizacao", "lavagem", "desinfecção", "desinfeccao", "sanitização",
+        "sanitizacao", "lixo", "resíduo", "residuo", "entulho", "sujeira", "conservação", "conservacao",
+        "dedetização", "dedetizacao", "pragas", "insetos", "baratas", "cupins"]),
+    ("Hotelaria / Hospedagem", [
+        "hóspede", "hospede", "hóspedes", "hospedes", "quarto", "quartos", "suíte", "suite", "apartamento",
+        "hospedagem", "hotel", "hotelaria", "frigobar do quarto", "tv do quarto", "cama", "colchão",
+        "colchao", "enxoval", "rouparia"]),
+    ("Acessibilidade", [
+        "acessibilidade", "pessoa com deficiência", "pessoa com deficiencia", "pcd", "rampa", "corrimão",
+        "corrimao", "piso tátil", "piso tatil", "banheiro acessível", "banheiro acessivel", "barra de apoio",
+        "plataforma acessível", "plataforma acessivel"]),
+    ("Mobiliário", [
+        "cadeira", "mesa", "armário", "armario", "gaveta", "estante", "balcão", "balcao", "banco",
+        "mobiliário", "mobiliario", "móvel", "movel", "escrivaninha", "arquivo", "prateleira"]),
+    ("Segurança Patrimonial", [
+        "segurança patrimonial", "seguranca patrimonial", "alarme", "sensor de presença",
+        "sensor de presenca", "cerca elétrica", "cerca eletrica", "portão eletrônico", "portao eletronico",
+        "fechamento eletrônico", "fechamento eletronico"]),
+]
+
+# Quando o texto não casa nenhuma regra, usa a "tipoFalha" (disciplina) informada na OS
+CATEGORIA_POR_TIPO_FALHA = {
+    "CÍVIL": "Civil / Edificações", "CIVIL": "Civil / Edificações",
+    "ELÉTRICA": "Elétrica", "ELETRICA": "Elétrica",
+    "MECÂNICA": "Mecânica", "MECANICA": "Mecânica",
+    "AUTOMAÇÃO": "Equipamentos", "AUTOMACAO": "Equipamentos",
+    "CALDEIRARIA": "Mecânica", "USINAGEM": "Mecânica", "BALANCEAMENTO": "Mecânica",
+    "T.I": "Telecomunicações / TI", "TI": "Telecomunicações / TI",
+}
+STOP_PT = ['de', 'a', 'o', 'que', 'e', 'do', 'da', 'em', 'um', 'para', 'com', 'na', 'por', 'os', 'as', 'no', 'dos', 'das']
+
+
+def _compilar_regras():
+    saida = []
+    for cat, termos in REGRAS_NLP:
+        partes = []
+        for t in dict.fromkeys(str(x).lower() for x in termos):
+            # termos curtos ("dr", "tv", "ap", "gn"...) só valem como palavra inteira (evita "hidráulica" -> "dr")
+            partes.append(r"\b" + re.escape(t) + r"\b" if len(t) <= 3 else re.escape(t))
+        saida.append((cat, re.compile("|".join(partes))))
+    return saida
+
+
+REGRAS_COMPILADAS = _compilar_regras()
+
+
+def classificar_texto_nlp(df: pd.DataFrame, coluna_texto: str) -> pd.DataFrame:
+    df_cls = df.copy()
+    if coluna_texto not in df_cls.columns:
+        return df_cls
+
+    textos = df_cls[coluna_texto].fillna("").astype(str).str.lower()
+    cat = pd.Series(np.nan, index=df_cls.index, dtype="object")
+
+    for nome, rx in REGRAS_COMPILADAS:
+        livre = cat.isna()
+        if not livre.any():
+            break
+        achou = textos[livre].str.contains(rx, na=False)
+        cat.loc[achou[achou].index] = nome
+
+    if "TIPO DE FALHA" in df_cls.columns:
+        via_tipo = df_cls["TIPO DE FALHA"].map(lambda x: CATEGORIA_POR_TIPO_FALHA.get(str(x).strip().upper()))
+        cat = cat.where(cat.notna(), via_tipo)
+
+    cat = cat.fillna("Outros / Diversos")
+
+    # O que sobrou em "Outros" é agrupado por similaridade de texto (TF-IDF + KMeans) e nomeado pelos termos mais fortes
+    try:
+        mask = (cat == "Outros / Diversos") & (textos.str.strip() != "")
+        if mask.sum() > 10:
+            vec = TfidfVectorizer(max_features=500, stop_words=STOP_PT)
+            X = vec.fit_transform(textos[mask])
+            k = min(3, max(1, int(mask.sum() / 10)))
+            if k > 1:
+                km = KMeans(n_clusters=k, random_state=42, n_init=10).fit(X)
+                termos = np.array(vec.get_feature_names_out())
+                nomes = {i: "Outros (" + ", ".join(termos[np.argsort(km.cluster_centers_[i])[::-1][:2]]) + ")"
+                         for i in range(k)}
+                cat.loc[mask] = [nomes[c] for c in km.labels_]
+    except Exception:
+        pass
+
+    df_cls["CATEGORIA_NLP"] = cat
+    return df_cls
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Preparando a base (datas, status e classificação NLP)...")
+def preparar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
+    """Padroniza o CSV e cria TODAS as colunas auxiliares usadas por dashboard, painel, pesquisa e chat."""
+    d = padronizar_base(df_bruto)
+    hoje = pd.Timestamp.today().normalize()
+
+    mapa = {s: grupo_status(s) for s in d["STATUS"].dropna().unique()}
+    d["STATUS_GRUPO"] = d["STATUS"].map(mapa).fillna("Pendentes / Abertas")
+
+    d["MES_REF"] = d["ABERTO EM"].dt.to_period("M").dt.to_timestamp()
+    d["ANO_MES"] = d["ABERTO EM"].dt.strftime("%Y-%m")
+    d["ANO"] = d["ABERTO EM"].dt.year
+    d["MES"] = d["ABERTO EM"].dt.month
+
+    # Tempo de atendimento = previsto -> finalização (só valores >= 0, como no app original)
+    dias = (d["FINALIZAÇÃO"] - d["EXEC. PREVISTA"]).dt.total_seconds() / 86400
+    d["TEMPO_DIAS"] = dias.where(dias >= 0)
+    # Tempo de resolução = abertura -> finalização
+    res = (d["FINALIZAÇÃO"] - d["ABERTO EM"]).dt.total_seconds() / 86400
+    d["TEMPO_RESOLUCAO_DIAS"] = res.where(res >= 0)
+
+    # Atrasada = ainda não concluída/cancelada e com execução prevista já vencida
+    aberta = d["STATUS_GRUPO"].isin(["Pendentes / Abertas", "Programadas"])
+    d["ATRASADA"] = aberta & (d["EXEC. PREVISTA"] < hoje)
+    d["DIAS_ATRASO"] = (hoje - d["EXEC. PREVISTA"]).dt.days.where(d["ATRASADA"])
+    d["IDADE_DIAS"] = (hoje - d["ABERTO EM"]).dt.days.where(d["STATUS_GRUPO"] == "Pendentes / Abertas")
+
+    # Classificação NLP: observação de abertura + nome do plano (checklists/roteiros quase não têm observação)
+    d["TEXTO_NLP"] = d["OBSERVAÇÃO ABERTURA"].fillna("") + " " + d["PLANO DE MANUTENÇÃO"].fillna("")
+    d = classificar_texto_nlp(d, "TEXTO_NLP")
+
+    # Texto completo (sem acentos, minúsculo) para pesquisa e chat
+    texto = pd.Series("", index=d.index)
+    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP"]:
+        texto = texto + " " + d[c].fillna("").astype(str)
+    d["TEXTO_COMPLETO"] = texto.map(_norm)
+    return d
+
+
+def exportar_formato_csv(d: pd.DataFrame) -> bytes:
+    """Devolve as OS no MESMO formato do arquivo de entrada (OrdemServico[Column1.xxx])."""
+    cols = [c for c in COLUNAS_CSV if c in d.columns]
+    out = d[cols].copy()
+    for c in COLUNAS_DATA:
+        if c in out.columns:
+            out[c] = out[c].dt.strftime("%Y-%m-%dT%H:%M:%S")
+    out.columns = [f"{PREFIXO_CSV}{COLUNAS_CSV[c]}]" for c in cols]
+    return out.to_csv(index=False).encode("utf-8-sig")
+
+
+# ==========================================
+# CONFIGURAÇÃO DA IA (GROQ)
+# ==========================================
+def obter_modelo_ativo(client, api_key: str) -> str:
+    if not api_key:
+        return "llama-3.1-8b-instant"
+    try:
+        modelos_disponiveis = client.models.list()
+        for m in modelos_disponiveis.data:
+            m_id = m.id.lower()
+            if "llama-3.1-8b" in m_id or "8b" in m_id:
+                return m.id
+        for m in modelos_disponiveis.data:
+            m_id = m.id.lower()
+            if any(nome in m_id for nome in ["llama-3.1", "qwen"]) and not any(ign in m_id for ign in ["guard", "safeguard", "whisper", "vision", "embed", "gpt-oss"]):
+                return m.id
+    except Exception:
+        pass
+    return "llama-3.1-8b-instant"
+
+
+
+def _top_dict(serie, n=8):
+    s = serie.dropna().astype(str)
+    s = s[s.str.strip() != ""]
+    return s.value_counts().head(n).to_dict() if len(s) else {}
+
+
+def gerar_relatorio_ia(termo: str, df_filtrado: pd.DataFrame, api_key: str) -> str:
+    if not api_key:
+        return "⚠️ Chave da Groq não configurada! Insira sua chave na barra lateral."
+    try:
+        client = Groq(api_key=api_key)
+    except Exception as e:
+        return f"❌ Erro ao inicializar o cliente Groq: {e}"
+
+    modelo_ativo = obter_modelo_ativo(client, api_key)
+
+    # Relatos reais: observação de abertura; se não houver, usa o nome do plano de manutenção
+    obs = df_filtrado["OBSERVAÇÃO ABERTURA"].dropna().astype(str)
+    obs = obs.map(lambda t: re.sub(r"\s+", " ", t).strip().lower()[:140])
+    obs = obs[obs != ""]
+    if obs.empty:
+        obs = df_filtrado["PLANO DE MANUTENÇÃO"].dropna().astype(str).str.lower().str.slice(0, 140)
+
+    top_falhas = obs.value_counts().head(15).reset_index()
+    top_falhas.columns = ["Descricao_Falha", "Frequencia"]
+    ranking_texto = "\n".join(f"- {r['Descricao_Falha']} (Ocorrências: {r['Frequencia']})"
+                              for _, r in top_falhas.iterrows())
+
+    contexto = [f"Status: {_top_dict(df_filtrado['STATUS_GRUPO'])}",
+                f"Tipos de manutenção: {_top_dict(df_filtrado['TIPO DE MANUTENÇÃO'])}",
+                f"Prioridades: {_top_dict(df_filtrado['PRIORIDADE'])}",
+                f"Categorias (NLP): {_top_dict(df_filtrado['CATEGORIA_NLP'])}",
+                f"Planos de manutenção mais frequentes: {_top_dict(df_filtrado['PLANO DE MANUTENÇÃO'], 6)}",
+                f"Tipo de falha: {_top_dict(df_filtrado['TIPO DE FALHA'])}",
+                f"Sintomas: {_top_dict(df_filtrado['SINTOMA'])}",
+                f"Causas do defeito: {_top_dict(df_filtrado['CAUSA DO DEFEITO'])}",
+                f"Soluções aplicadas: {_top_dict(df_filtrado['SOLUÇÃO DO DEFEITO'])}"]
+    if df_filtrado["UNIDADE"].nunique() > 1:
+        contexto.append(f"Unidades: {_top_dict(df_filtrado['UNIDADE'], 10)}")
+    n_atr = int(df_filtrado["ATRASADA"].sum())
+    contexto.append(f"OS atrasadas (execução prevista vencida e não concluídas): {n_atr}")
+    if df_filtrado["TEMPO_RESOLUCAO_DIAS"].notna().any():
+        contexto.append(f"Tempo médio de resolução (abertura→finalização): {df_filtrado['TEMPO_RESOLUCAO_DIAS'].mean():.1f} dias")
+    if df_filtrado["CUSTO_TOT"].sum() > 0:
+        contexto.append(f"Custo total: {formatar_moeda_br(df_filtrado['CUSTO_TOT'].sum())}")
+    contexto_txt = "\n".join(contexto)
+
+    prompt = f"""Você é um especialista em manutenção de Ordens de Serviço (OS) de uma rede de unidades do Senac (escolas, hotel e unidades móveis).
+Foram encontrados {len(df_filtrado)} registros no total para a pesquisa '{termo.upper()}'.
+
+Panorama dos registros encontrados:
+{contexto_txt}
+
+Abaixo está o ranking real dos relatos e descrições registrados nas OS:
+{ranking_texto}
+
+Escreva um relatório executivo detalhado em português contendo:
+1. Resumo dos Principais Problemas Relatados (Inclua obrigatoriamente uma tabela em Markdown com colunas 'Descrição da Falha / Problema' e 'Frequência')
+2. Análise das unidades, planos de manutenção e categorias mais afetados por esses chamados
+3. Padrões ou Causas Recorrentes baseados nos relatos reais, sintomas, causas e soluções
+4. Recomendações e Ações Preventivas direcionadas a esses problemas
+Use somente os dados fornecidos; não invente números."""
+
+    try:
+        response = client.chat.completions.create(
+            messages=[{"role": "user", "content": prompt}],
+            model=modelo_ativo,
+            temperature=0.2,
+            max_tokens=1200,
+        )
+        return response.choices[0].message.content
+    except Exception as e:
+        return f"❌ Erro ao gerar relatório com a IA: {e}"
+
+
+# ==========================================
+# CHAT INTELIGENTE (PLANO DE CONSULTA + PANDAS + BUSCA PRECISA)
+# ==========================================
+def obter_modelo_chat(client) -> str:
+    """Prefere um modelo maior (melhor para planejar consultas); cai para o 8b."""
+    try:
+        ids = [m.id for m in client.models.list().data]
+        for preferido in ["llama-3.3-70b-versatile", "llama-3.1-70b-versatile"]:
+            if preferido in ids:
+                return preferido
+    except Exception:
+        pass
+    return obter_modelo_ativo(client, "ok")
+
+
+COLUNAS_OCULTAS_IA = ("TEXTO_NLP", "TEXTO_COMPLETO", "ID", "MES_REF", "CANCELADO EM")
+
+
+def preparar_df_chat(df: pd.DataFrame) -> pd.DataFrame:
+    """A base já vem pronta de preparar_base(); aqui só se garante o texto pesquisável."""
+    d = df.copy()
+    if "TEXTO_COMPLETO" not in d.columns:
+        texto = pd.Series("", index=d.index)
+        for c in COLUNAS_TEXTO:
+            if c in d.columns:
+                texto = texto + " " + d[c].fillna("").astype(str)
+        d["TEXTO_COMPLETO"] = texto.map(_norm)
+    return d
+
+
+def descrever_esquema(d: pd.DataFrame) -> str:
+    """Resumo das colunas (nome, tipo e valores possíveis) para a IA planejar a consulta."""
+    linhas = []
+    for col in d.columns:
+        if col in COLUNAS_OCULTAS_IA or col.startswith("CUSTO") and d[col].sum() == 0:
+            continue
+        serie = d[col]
+        if pd.api.types.is_datetime64_any_dtype(serie):
+            tipo = "data"
+            exemplo = f"de {serie.min():%d/%m/%Y} até {serie.max():%d/%m/%Y}" if serie.notna().any() else "vazia"
+        elif pd.api.types.is_bool_dtype(serie):
+            tipo = "booleano"
+            exemplo = "valores: True, False"
+        elif pd.api.types.is_numeric_dtype(serie):
+            tipo = "número"
+            exemplo = f"min {serie.min():.2f} | max {serie.max():.2f}" if serie.notna().any() else "vazia"
+        else:
+            tipo = "texto"
+            nun = serie.nunique(dropna=True)
+            if nun <= 25:
+                exemplo = "valores: " + ", ".join(map(str, serie.dropna().unique()[:25]))
+            else:
+                exemplo = f"{nun} valores distintos, ex.: " + ", ".join(map(str, serie.dropna().unique()[:3]))
+        linhas.append(f"- {col} ({tipo}): {str(exemplo)[:300]}")
+    return "\n".join(linhas)
+
+
+def montar_estatisticas_globais(d: pd.DataFrame) -> str:
+    partes = [f"Total de registros: {len(d)}"]
+
+    if "ABERTO EM" in d.columns and d["ABERTO EM"].notna().any():
+        partes.append(f"Período (abertura): {d['ABERTO EM'].min():%d/%m/%Y} até {d['ABERTO EM'].max():%d/%m/%Y}")
+
+    for rotulo, col in [("Unidades", "UNIDADE"), ("Status", "STATUS"), ("Grupo de status", "STATUS_GRUPO"),
+                        ("Tipos de manutenção", "TIPO DE MANUTENÇÃO"), ("Prioridades", "PRIORIDADE"),
+                        ("Categorias NLP", "CATEGORIA_NLP"), ("Tipo de falha", "TIPO DE FALHA"),
+                        ("Sintomas", "SINTOMA"), ("Causas", "CAUSA DO DEFEITO"),
+                        ("Soluções", "SOLUÇÃO DO DEFEITO"), ("Planos de manutenção", "PLANO DE MANUTENÇÃO"),
+                        ("Solicitantes", "SOLICITANTE")]:
+        if col in d.columns:
+            r = d[col].value_counts().head(10).to_dict()
+            if r:
+                partes.append(f"Top {rotulo}: {r}")
+
+    if "ATRASADA" in d.columns:
+        partes.append(f"OS atrasadas (execução prevista vencida e não concluídas): {int(d['ATRASADA'].sum())}")
+    if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
+        partes.append(f"Custo total de materiais: {formatar_moeda_br(d['CUSTO_MAT'].sum())}")
+        partes.append(f"Custo total de mão de obra externa: {formatar_moeda_br(d['CUSTO_MOE'].sum())}")
+        partes.append(f"Custo total geral: {formatar_moeda_br(d['CUSTO_TOT'].sum())}")
+    if "TEMPO_DIAS" in d.columns and d["TEMPO_DIAS"].notna().any():
+        partes.append(f"Tempo médio de atendimento (previsto→finalização): {d['TEMPO_DIAS'].mean():.1f} dias")
+    if "TEMPO_RESOLUCAO_DIAS" in d.columns and d["TEMPO_RESOLUCAO_DIAS"].notna().any():
+        partes.append(f"Tempo médio de resolução (abertura→finalização): {d['TEMPO_RESOLUCAO_DIAS'].mean():.1f} dias")
+    if "ANO_MES" in d.columns:
+        partes.append(f"OS por mês: {d['ANO_MES'].value_counts().sort_index().to_dict()}")
+
+    return "\n".join(partes)
+
+
+def _extrair_json(texto: str) -> dict:
+    try:
+        texto = re.sub(r"```(?:json)?", "", texto).strip()
+        ini, fim = texto.find("{"), texto.rfind("}")
+        return json.loads(texto[ini:fim + 1])
+    except Exception:
+        return {}
+
+
+
+def planejar_consulta(client, modelo, pergunta, esquema, historico) -> dict:
+    """A IA converte a pergunta em um plano estruturado (não executa nada)."""
+    hist_txt = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in (historico or [])[-4:])
+    metricas = [c for c in ("TEMPO_DIAS", "TEMPO_RESOLUCAO_DIAS", "DIAS_ATRASO", "IDADE_DIAS",
+                            "CUSTO_TOT", "CUSTO_MAT", "CUSTO_MOE") if f"- {c} (" in esquema]
+    prompt = f"""Hoje é {pd.Timestamp.today():%d/%m/%Y}.
+Você converte perguntas sobre uma base de Ordens de Serviço (OS) de manutenção das unidades do Senac em um plano de consulta JSON.
+
+COLUNAS DISPONÍVEIS:
+{esquema}
+
+CONVERSA RECENTE (para entender perguntas de continuação):
+{hist_txt or '(vazia)'}
+
+PERGUNTA ATUAL: {pergunta}
+
+Responda APENAS com JSON neste formato (use somente colunas listadas acima):
+{{
+  "modo": "listar",
+  "busca_todas": [["ar condicionado", "ar-condicionado", "split"], ["hotel"]],
+  "filtros": [{{"coluna": "STATUS_GRUPO", "op": "igual", "valor": "Concluídas"}}],
+  "ordenar_por": "FINALIZAÇÃO",
+  "ordem": "desc",
+  "limite": 3,
+  "agrupar_por": [],
+  "metrica": "contagem",
+  "coluna_metrica": null
+}}
+
+Regras:
+- modo "listar": a pergunta pede registros específicos (última/primeira/mais recente, quais OS, quando foi, o que foi feito, detalhes de um equipamento/local). Retorna as OS ordenadas.
+- modo "agregar": a pergunta pede contagem, soma, média, ranking ou evolução (use agrupar_por, metrica, coluna_metrica).
+- busca_todas: lista de CONCEITOS; TODOS precisam aparecer no texto da OS (E). Cada conceito é uma lista de sinônimos (OU). Escreva sem acentos e em minúsculas. Use só as palavras essenciais, curtas e simples (ex.: "ar condicionado", "vazamento", "bomba").
+- Unidade/escola/hotel: prefira filtro {{"coluna": "UNIDADE", "op": "contem", "valor": "mossoro"}} (valores de UNIDADE estão listados acima). Se a pergunta citar uma unidade, NÃO a coloque em busca_todas.
+- Perguntas "feita/realizada/executada/concluída/finalizada": adicione filtro STATUS_GRUPO igual "Concluídas". "pendente/aberta": "Pendentes / Abertas". "programada": "Programadas". "cancelada": "Canceladas". "atrasada/vencida": filtro ATRASADA igual "True".
+- Tipo de manutenção (TIPO DE MANUTENÇÃO): CORRETIVA PROGRAMADA, CORRETIVA EMERGENCIAL, CHECKLIST, ROTEIRO, MELHORIA. Prioridade: ALTA, MEDIA, BAIXA.
+- "última/mais recente": ordenar_por = FINALIZAÇÃO (se concluída) ou ABERTO EM, ordem "desc", limite 3. "primeira/mais antiga": ordem "asc". "próximas/programadas para": ordenar_por EXEC. PREVISTA, ordem "asc".
+- op permitidos: igual, diferente, contem, em, maior, menor, entre (valor = [inicio, fim]; datas AAAA-MM-DD).
+- metrica: contagem, soma, media, max ou min; se não for contagem, informe coluna_metrica numérica ({', '.join(metricas) or 'nenhuma disponível'}).
+- agrupar_por: no máximo 2 colunas (ANO_MES para evolução mensal, STATUS_GRUPO, CATEGORIA_NLP, UNIDADE, TIPO DE MANUTENÇÃO, PLANO DE MANUTENÇÃO, SOLICITANTE etc.).
+- Pergunta conceitual (sem dados): modo "agregar" com tudo vazio."""
+
+    kwargs = dict(messages=[{"role": "user", "content": prompt}], model=modelo,
+                  temperature=0.0, max_tokens=600)
+    try:
+        resp = client.chat.completions.create(response_format={"type": "json_object"}, **kwargs)
+    except Exception:
+        try:
+            resp = client.chat.completions.create(**kwargs)
+        except Exception:
+            return {}
+    return _extrair_json(resp.choices[0].message.content)
+
+
+def _aplicar_filtro(d: pd.DataFrame, f: dict) -> pd.DataFrame:
+    col, op, val = f.get("coluna"), f.get("op"), f.get("valor")
+    if col not in d.columns or val is None:
+        return d
+    s = d[col]
+
+    if op in ("igual", "diferente", "contem", "em"):
+        txt = s.astype(str).map(_norm)
+        if op == "igual":
+            m = txt == _norm(val)
+        elif op == "diferente":
+            m = txt != _norm(val)
+        elif op == "contem":
+            m = txt.str.contains(re.escape(_norm(val)), na=False)
+        else:
+            vals = val if isinstance(val, list) else [val]
+            m = txt.isin([_norm(v) for v in vals])
+        return d[m]
+
+    is_data = pd.api.types.is_datetime64_any_dtype(s)
+    conv = (lambda x: pd.to_datetime(x, errors="coerce", dayfirst=True)) if is_data else (lambda x: pd.to_numeric(x, errors="coerce"))
+    serie = s if is_data else pd.to_numeric(s, errors="coerce")
+
+    if op in ("maior", "menor"):
+        ref = conv(val)
+        if pd.isna(ref):
+            return d
+        return d[serie > ref] if op == "maior" else d[serie < ref]
+    if op == "entre" and isinstance(val, list) and len(val) == 2:
+        a, b = conv(val[0]), conv(val[1])
+        if pd.isna(a) or pd.isna(b):
+            return d
+        return d[(serie >= a) & (serie <= b)]
+    return d
+
+
+
+def _colunas_exibicao(d: pd.DataFrame) -> list:
+    base = ["CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA", "FINALIZAÇÃO", "STATUS", "TIPO DE MANUTENÇÃO",
+            "PRIORIDADE", "TIPO DE FALHA", "PLANO DE MANUTENÇÃO", "CATEGORIA_NLP", "SINTOMA",
+            "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA", "SOLICITANTE"]
+    if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
+        base.append("CUSTO_TOT")
+    return [c for c in base if c in d.columns]
+
+
+def registros_para_texto(d: pd.DataFrame, limite_txt: int = 400) -> str:
+    """Formata cada OS como uma linha 'campo: valor | campo: valor' (datas em dd/mm/aaaa)."""
+    linhas = []
+    for _, row in d.iterrows():
+        partes = []
+        for c in d.columns:
+            v = row[c]
+            if pd.isna(v) or str(v).strip().upper() in ("N/A", "NAN", "NAT", ""):
+                continue
+            if isinstance(v, pd.Timestamp):
+                v = v.strftime("%d/%m/%Y")
+            elif isinstance(v, float):
+                v = f"{v:.2f}"
+            partes.append(f"{c}: {str(v)[:limite_txt]}")
+        linhas.append("- " + " | ".join(partes))
+    return "\n".join(linhas) if linhas else "(nenhum registro)"
+
+STOPWORDS_PT = set("""
+a o as os um uma uns umas de do da dos das no na nos nas em para por com sem sobre entre ate ao aos que qual quais
+quanto quantos quantas quando onde como foi foram fez feita feito feitas feitos fazer ser esta estao tem temos tinha
+ultima ultimo ultimas ultimos primeira primeiro mais menos maior menor ja ainda todas todos toda todo me mostre
+mostra diga fale sobre existe existem houve manutencao manutencoes os.
+""".split())
+def extrair_termos_fallback(pergunta: str) -> list:
+    """Sem IA: pega as palavras relevantes da pergunta (como alguém digitaria na pesquisa textual)."""
+    palavras = re.findall(r"[a-zA-ZÀ-ÿ0-9\-]+", _norm(pergunta))
+    termos = [p for p in palavras if len(p) > 2 and p not in STOPWORDS_PT]
+    return termos[:4]
+
+
+
+def perfil_conjunto(d: pd.DataFrame) -> str:
+    """Resumo do conjunto de OS encontradas (para a IA analisar padrões, recorrências e custos)."""
+    if d.empty:
+        return "(nenhuma OS)"
+    p = [f"Total de OS encontradas: {len(d)}"]
+
+    if "ABERTO EM" in d.columns and d["ABERTO EM"].notna().any():
+        p.append(f"Período das OS: {d['ABERTO EM'].min():%d/%m/%Y} até {d['ABERTO EM'].max():%d/%m/%Y}")
+
+    for rotulo, col in [("Unidades", "UNIDADE"), ("Status", "STATUS"), ("Tipos de manutenção", "TIPO DE MANUTENÇÃO"),
+                        ("Prioridades", "PRIORIDADE"), ("Categorias", "CATEGORIA_NLP"),
+                        ("Planos", "PLANO DE MANUTENÇÃO"), ("Tipo de falha", "TIPO DE FALHA"),
+                        ("Sintomas", "SINTOMA"), ("Causas", "CAUSA DO DEFEITO"), ("Soluções", "SOLUÇÃO DO DEFEITO")]:
+        if col in d.columns:
+            r = d[col].value_counts().head(8).to_dict()
+            if r:
+                p.append(f"{rotulo}: {r}")
+
+    if "ANO_MES" in d.columns:
+        p.append(f"OS por mês: {d['ANO_MES'].value_counts().sort_index().tail(18).to_dict()}")
+
+    if "OBSERVAÇÃO ABERTURA" in d.columns:
+        obs = d["OBSERVAÇÃO ABERTURA"].dropna().astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.lower().str.slice(0, 90)
+        obs = obs[obs != ""]
+        if len(obs):
+            p.append(f"Relatos mais recorrentes: {obs.value_counts().head(10).to_dict()}")
+
+    if "ATRASADA" in d.columns:
+        p.append(f"OS atrasadas: {int(d['ATRASADA'].sum())}")
+    if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
+        p.append(f"Custo total (materiais + mão de obra externa): {formatar_moeda_br(d['CUSTO_TOT'].sum())}")
+    if "TEMPO_DIAS" in d.columns and d["TEMPO_DIAS"].notna().any():
+        p.append(f"Tempo médio de atendimento: {d['TEMPO_DIAS'].mean():.1f} dias")
+    if "TEMPO_RESOLUCAO_DIAS" in d.columns and d["TEMPO_RESOLUCAO_DIAS"].notna().any():
+        p.append(f"Tempo médio de resolução: {d['TEMPO_RESOLUCAO_DIAS'].mean():.1f} dias")
     return "\n".join(p)
 
 
-def chamar_ia(pergunta, d, api_key, historico=None):
+COLUNAS_DATA_PADRAO = ["FINALIZAÇÃO", "ABERTO EM", "EXEC. PREVISTA"]
+
+def executar_plano(d: pd.DataFrame, plano: dict):
+    """Executa o plano com pandas. Retorna (df_filtrado, tabela_resultado, descricao, modo, aviso)."""
+    desc, aviso = [], ""
+    modo = plano.get("modo") if plano.get("modo") in ("listar", "agregar") else "agregar"
+
+    # ---- 1) Busca de texto: conceitos em E, sinônimos em OU (sem acentos) ----
+    grupos = plano.get("busca_todas") or []
+    if plano.get("busca_texto"):
+        grupos = list(grupos) + [plano["busca_texto"]]
+    padroes, rotulos = [], []
+    for g in grupos:
+        if isinstance(g, str):
+            g = [g]
+        termos = [_norm(x) for x in g if str(x).strip()]
+        if termos:
+            padroes.append("|".join(re.escape(t) for t in termos))
+            rotulos.append(" / ".join(termos))
+
+    col_txt = "TEXTO_COMPLETO" if "TEXTO_COMPLETO" in d.columns else "TEXTO_BUSCA"
+    d0 = d
+    for pad, rot in zip(padroes, rotulos):
+        antes = len(d)
+        d = d[d[col_txt].str.contains(pad, na=False)]
+        desc.append(f"contém [{rot}] ({antes} → {len(d)})")
+
+    # Nenhuma OS tem TODOS os conceitos: informa e mostra apenas correspondência parcial (rotulada)
+    if padroes and d.empty:
+        contagens = {rot: int(d0[col_txt].str.contains(pad, na=False).sum()) for pad, rot in zip(padroes, rotulos)}
+        aviso = (f"NENHUMA OS contém TODOS os conceitos pedidos {rotulos}. "
+                 f"Quantidade de OS que contém cada conceito isoladamente: {contagens}.")
+        score = sum(d0[col_txt].str.contains(pad, na=False).astype(int) for pad in padroes)
+        melhor = int(score.max()) if len(score) else 0
+        if melhor > 0:
+            d = d0[score == melhor]
+            aviso += (f" Os registros abaixo são CORRESPONDÊNCIA PARCIAL (contêm {melhor} de {len(padroes)} conceitos) "
+                      f"e NÃO atendem a pergunta por completo.")
+
+    # ---- 2) Filtros estruturados (se um filtro zerar o resultado, é ignorado e avisado) ----
+    for f in plano.get("filtros", []) or []:
+        novo = _aplicar_filtro(d, f)
+        if novo.empty and not d.empty:
+            aviso += f" O filtro {f.get('coluna')} {f.get('op')} {f.get('valor')} não encontrou nenhuma OS e foi ignorado."
+            desc.append(f"{f.get('coluna')} {f.get('op')} {f.get('valor')} (IGNORADO: zerava o resultado)")
+            continue
+        desc.append(f"{f.get('coluna')} {f.get('op')} {f.get('valor')} ({len(d)} → {len(novo)})")
+        d = novo
+
+    d = d.copy()
+    try:
+        limite = int(plano.get("limite") or (5 if modo == "listar" else 15))
+    except Exception:
+        limite = 5 if modo == "listar" else 15
+    limite = max(1, min(limite, 30))
+    ascendente = (plano.get("ordem") == "asc")
+
+    # ---- 3a) Modo LISTAR: registros ordenados por data ----
+    if modo == "listar":
+        col_ord = plano.get("ordenar_por")
+        candidatas = ([col_ord] if col_ord in d.columns else []) + [c for c in COLUNAS_DATA_PADRAO if c in d.columns]
+        col_ord = next((c for c in candidatas
+                        if pd.api.types.is_datetime64_any_dtype(d[c]) and d[c].notna().any()), None)
+        if col_ord:
+            d = d.sort_values(col_ord, ascending=ascendente, na_position="last")
+            desc.append(f"ordenado por {col_ord} ({'crescente' if ascendente else 'decrescente'})")
+        tabela = d[_colunas_exibicao(d)].head(max(limite, 8))
+        return d, tabela, desc, modo, aviso
+
+    # ---- 3b) Modo AGREGAR ----
+    metrica = plano.get("metrica") or "contagem"
+    colm = plano.get("coluna_metrica")
+    grupos_col = [g for g in (plano.get("agrupar_por") or []) if g in d.columns][:2]
+
+    if metrica != "contagem" and colm in d.columns:
+        d[colm] = pd.to_numeric(d[colm], errors="coerce")
+        func = {"soma": "sum", "media": "mean", "max": "max", "min": "min"}.get(metrica, "sum")
+        if grupos_col:
+            res = d.groupby(grupos_col)[colm].agg(func).reset_index().sort_values(colm, ascending=ascendente)
+        else:
+            res = pd.DataFrame({f"{metrica.upper()}_{colm}": [getattr(d[colm], func)()]})
+    else:
+        if grupos_col:
+            res = d.groupby(grupos_col).size().reset_index(name="QUANTIDADE").sort_values("QUANTIDADE", ascending=ascendente)
+        else:
+            res = pd.DataFrame({"QUANTIDADE": [len(d)]})
+
+    if grupos_col and grupos_col[0] == "ANO_MES":
+        res = res.sort_values(grupos_col[0])
+    return d, res.head(limite if grupos_col else 1), desc, modo, aviso
+
+def buscar_linhas_relevantes(d: pd.DataFrame, pergunta: str, k: int = 15) -> pd.DataFrame:
+    """TF-IDF: retorna as k OS mais parecidas com a pergunta (usado só no modo agregar)."""
+    if d.empty:
+        return d
+    base = d["TEXTO_COMPLETO"] if "TEXTO_COMPLETO" in d.columns else d.iloc[:, 0].astype(str)
+    try:
+        vec = TfidfVectorizer(max_features=3000, ngram_range=(1, 2), sublinear_tf=True)
+        X = vec.fit_transform(base.astype(str))
+        q = vec.transform([_norm(pergunta)])
+        scores = (X @ q.T).toarray().ravel()
+        idx = [i for i in np.argsort(scores)[::-1][:k] if scores[i] > 0]
+        return d.iloc[idx] if idx else d.head(k)
+    except Exception:
+        return d.head(k)
+
+def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.DataFrame,
+                                              api_key: str, historico=None, termo_busca=None):
+    """Pesquisa como a Pesquisa Textual e responde com inteligência.
+    Retorna (resposta_texto, tabela_de_OS_encontradas_ou_None, resumo_da_busca)."""
     if not api_key:
-        return "Configure a chave da Groq na barra lateral para habilitar a IA."
-    if Groq is None:
-        return "Biblioteca groq não instalada. Execute: pip install groq"
+        return "⚠️ Chave da Groq não configurada! Insira sua chave na barra lateral.", None, ""
     try:
         client = Groq(api_key=api_key)
-        contexto = contexto_ia(d)
-        msgs = [{"role":"system","content":
-            "Você é analista sênior de manutenção predial e gestão de ordens de serviço do SENAC. "
-            "Responda em português, com rigor analítico. Use somente os dados fornecidos. "
-            "Não invente valores. Diferencie fatos, hipóteses e recomendações. "
-            "Quando não houver informação suficiente, declare a limitação. "
-            "Considere que os dados estão filtrados por unidade e período."}]
-        for m in (historico or [])[-6:]:
-            msgs.append({"role":m["role"],"content":m["content"][:2500]})
-        msgs.append({"role":"user","content":f"BASE ANALÍTICA:\n{contexto}\n\nPERGUNTA:\n{pergunta}"})
-        resp = client.chat.completions.create(
-            model="llama-3.3-70b-versatile", messages=msgs,
-            temperature=0.2, max_tokens=1800,
-        )
-        return resp.choices[0].message.content
     except Exception as e:
-        return f"Falha ao consultar a IA: {e}"
+        return f"❌ Erro ao inicializar o cliente Groq: {e}", None, ""
 
+    modelo = obter_modelo_chat(client)
 
-# ---------------------------------------------------------------------
-# CARREGAMENTO PRINCIPAL
-# ---------------------------------------------------------------------
-st.markdown("""
-<div class="hero">
- <h2>🛠️ Gestão de Ordens de Serviço — SENAC</h2>
- <p>Base centralizada OrdemServico · Indicadores operacionais · Inteligência analítica</p>
-</div>
-""", unsafe_allow_html=True)
-
-with st.sidebar:
-    st.header("⚙️ Fonte de dados")
-    arquivo = st.file_uploader("Importar banco de dados (CSV)", type=["csv"], key="csv_ordem_servico")
-    api_key = st.text_input("Chave da API Groq (opcional)", type="password",
-                            value=st.secrets.get("GROQ_API_KEY", "") if hasattr(st, "secrets") else "")
-    st.caption("O arquivo CSV enviado nesta sessão alimenta todos os módulos do aplicativo.")
-    st.divider()
-    st.subheader("Sobre a base")
-    st.caption("A coluna de unidade é identificada pelo campo `OrdemServico[Column1.unidade]`.")
-
-if arquivo is not None:
     try:
-        bruto = ler_csv(arquivo)
-        df = adaptar_base(bruto)
-        st.session_state["base_os"] = df
-        st.session_state["nome_base_os"] = arquivo.name
+        d = preparar_df_chat(df)
+        esquema = descrever_esquema(d)
+        stats_globais = montar_estatisticas_globais(d)
+
+        plano = planejar_consulta(client, modelo, pergunta_usuario, esquema, historico)
+
+        if termo_busca and termo_busca.strip():
+            # Termo manual: pesquisa exatamente como na aba Pesquisa Textual
+            plano["busca_todas"] = [[termo_busca.strip()]]
+            plano.pop("busca_texto", None)
+            if plano.get("modo") not in ("listar", "agregar"):
+                plano["modo"] = "listar"
+        elif (not plano.get("busca_todas") and not plano.get("busca_texto") and not plano.get("filtros")
+              and not plano.get("agrupar_por") and (plano.get("metrica") or "contagem") == "contagem"):
+            # Plano vazio/falhou: usa as palavras da pergunta como termos de pesquisa
+            kws = extrair_termos_fallback(pergunta_usuario)
+            if kws:
+                plano["busca_todas"] = [[k] for k in kws]
+                plano["modo"] = "listar"
+
+        d_filtrado, tabela, desc_filtros, modo, aviso = executar_plano(d, plano)
     except Exception as e:
-        st.error(f"Erro ao importar o CSV: {e}")
-        st.stop()
-elif "base_os" in st.session_state:
-    df = st.session_state["base_os"]
-else:
-    caminho_padrao = os.getenv("ORDEMSERVICO_CSV", "OrdemServico.csv")
-    if os.path.exists(caminho_padrao):
-        try:
-            with open(caminho_padrao, "rb") as f:
-                df = adaptar_base(ler_csv(f))
-            st.session_state["base_os"] = df
-            st.session_state["nome_base_os"] = os.path.basename(caminho_padrao)
-        except Exception as e:
-            st.error(f"Não foi possível carregar {caminho_padrao}: {e}")
-            st.stop()
+        return f"❌ Erro ao processar os dados: {e}", None, ""
+
+    busca_aplicada = any(x.startswith("contém") for x in desc_filtros)
+    filtros_txt = "; ".join(desc_filtros) if desc_filtros else "nenhum"
+    hist_txt = "\n".join(f"{m['role']}: {m['content'][:400]}" for m in (historico or [])[-4:])
+
+    # ---- Blocos de dados do prompt ----
+    bloco_busca = f"""=== BUSCA REALIZADA (mesma lógica da Pesquisa Textual) ===
+Critérios: {filtros_txt}
+OS encontradas: {len(d_filtrado)}
+{('ATENÇÃO: ' + aviso) if aviso else ''}"""
+
+    bloco_perfil = ""
+    if busca_aplicada:
+        bloco_perfil = f"\n=== PERFIL DAS OS ENCONTRADAS ===\n{perfil_conjunto(d_filtrado)}\n"
+
+    if modo == "listar":
+        bloco_dados = f"""=== REGISTROS (ordenados; o PRIMEIRO é o mais recente quando a ordem é decrescente) ===
+{registros_para_texto(tabela)}"""
+        regras_extra = """- Para "última/mais recente", baseie-se no PRIMEIRO registro: cite código da OS, datas, status, setor/máquina e o que foi feito (observações). Para "primeira", use a ordem crescente.
+- Para perguntas analíticas (problemas recorrentes, causas, custos, tendência, recomendações), use o PERFIL DAS OS ENCONTRADAS e os registros, identifique padrões e dê recomendações práticas.
+- Mencione brevemente quantas OS foram encontradas no total."""
     else:
-        st.info("Envie o arquivo `OrdemServico.csv` pelo menu lateral para iniciar o aplicativo.")
-        st.stop()
+        amostra = buscar_linhas_relevantes(d_filtrado, pergunta_usuario, k=15)
+        amostra_txt = (registros_para_texto(amostra[_colunas_exibicao(amostra)], limite_txt=250)
+                       if len(amostra) else "(nenhuma OS correspondente)")
+        bloco_dados = f"""=== RESULTADO EXATO DA CONSULTA (calculado com pandas; fonte mais confiável para números) ===
+{tabela.to_string(index=False)}
 
-if "UNIDADE" not in df.columns:
-    st.error("A coluna de unidade não foi localizada. Verifique se o CSV contém OrdemServico[Column1.unidade].")
-    st.stop()
+=== OS MAIS RELEVANTES PARA A PERGUNTA ({len(amostra)} de {len(d_filtrado)}) ===
+{amostra_txt}"""
+        regras_extra = """- Use os números do "RESULTADO EXATO" para contagens, somas e médias; não recalcule nem invente valores.
+- Depois dos números, acrescente uma breve análise (o que chama atenção, possíveis causas, recomendação) quando fizer sentido."""
 
-unidades = sorted(df["UNIDADE"].dropna().astype(str).unique().tolist())
-if not unidades:
-    st.error("A base não possui unidades preenchidas.")
-    st.stop()
+    prompt = f"""Você é um analista sênior de gestão de manutenção. Responda SOMENTE com base nos dados abaixo.
 
-with st.sidebar:
-    st.header("🔎 Filtros globais")
-    modo_unidade = st.radio("Escopo", ["Uma unidade", "Todas as unidades"], index=0)
-    if modo_unidade == "Uma unidade":
-        unidade_sel = st.selectbox("Unidade SENAC", unidades)
-        unidades_ativas = [unidade_sel]
-    else:
-        unidade_sel = "Todas as unidades"
-        unidades_ativas = unidades
-    status_opts = ["Todas"] + sorted(df["STATUS_GRUPO"].dropna().unique().tolist())
-    status_sel = st.selectbox("Situação", status_opts)
-    prioridade_opts = ["Todas"] + sorted(df["PRIORIDADE"].dropna().astype(str).unique().tolist()) if "PRIORIDADE" in df else ["Todas"]
-    prioridade_sel = st.selectbox("Prioridade", prioridade_opts)
-    tipo_opts = ["Todos"] + sorted(df["TIPO_MANUTENCAO"].dropna().astype(str).unique().tolist()) if "TIPO_MANUTENCAO" in df else ["Todos"]
-    tipo_sel = st.selectbox("Tipo de manutenção", tipo_opts)
+=== ESTATÍSTICAS GLOBAIS DA BASE ===
+{stats_globais}
 
-datas = df["DATA_ABERTURA"].dropna() if "DATA_ABERTURA" in df.columns else pd.Series(dtype="datetime64[ns]")
-periodo_padrao = (datas.min().date(), datas.max().date()) if not datas.empty else (date.today(), date.today())
-with st.sidebar:
-    periodo_sel = st.date_input("Período de abertura", value=periodo_padrao, format="DD/MM/YYYY")
+{bloco_busca}
+{bloco_perfil}
+{bloco_dados}
 
-d = aplicar_filtros(df, unidades_ativas, periodo_sel, status_sel, prioridade_sel, tipo_sel)
-st.caption(f"Base: **{st.session_state.get('nome_base_os','OrdemServico.csv')}** · "
-           f"{len(df):,} registros originais · {len(d):,} registros após filtros".replace(",", "."))
+=== CONVERSA RECENTE ===
+{hist_txt or '(início da conversa)'}
 
-# ---------------------------------------------------------------------
-# NAVEGAÇÃO
-# ---------------------------------------------------------------------
-abas = st.tabs([
-    "📊 Dashboard", "🏢 Comparativo de unidades", "🏷️ Categorias e problemas",
-    "🔍 Pesquisa e relatórios IA", "💬 Chat inteligente", "📋 Base completa"
-])
+REGRAS:
+{regras_extra}
+- Se houver ATENÇÃO dizendo que nenhuma OS atende todos os critérios, diga isso com clareza no início; só depois, se útil, cite os registros parciais como aproximação, deixando claro que NÃO são exatamente o que foi perguntado.
+- Valores monetários em formato brasileiro (R$ 1.234,56).
+- Se a informação não estiver nos dados, diga claramente que não foi possível encontrar. Nunca invente.
+- Seja objetivo e use tabela Markdown quando houver ranking ou comparação.
+- Responda em português.
+
+PERGUNTA: {pergunta_usuario}"""
+
+    evidencia = (d_filtrado[_colunas_exibicao(d_filtrado)].head(500)
+                 if (busca_aplicada or modo == "listar") else tabela)
+    resumo = f"{filtros_txt} → {len(d_filtrado)} OS" if desc_filtros else f"{len(d_filtrado)} OS"
+
+    try:
+        resp = client.chat.completions.create(
+            messages=[{"role": "user", "content": prompt}],
+            model=modelo,
+            temperature=0.15,
+            max_tokens=1000,
+        )
+        return resp.choices[0].message.content, evidencia, resumo
+    except Exception as e:
+        return f"❌ Erro ao responder pergunta: {e}", None, resumo
 
 
-# ---------------------------------------------------------------------
-# 1. DASHBOARD
-# ---------------------------------------------------------------------
-with abas[0]:
-    st.subheader(f"Dashboard — {unidade_sel}")
+
+def extrair_dados_tabela_markdown(relatorio_texto: str):
+    """Extrai a primeira tabela Markdown do relatório (categoria + frequência) como Series, ou None."""
+    try:
+        linhas, dentro = [], False
+        for l in relatorio_texto.splitlines():
+            l = l.strip()
+            if l.startswith("|"):
+                linhas.append(l)
+                dentro = True
+            elif dentro:
+                break
+        if len(linhas) < 3:
+            return None
+
+        def celulas(l):
+            return [c.strip().strip("*").strip() for c in l.strip("|").split("|")]
+
+        cab = celulas(linhas[0])
+        corpo = [celulas(l) for l in linhas[1:] if not re.fullmatch(r"[\s|:\-]+", l)]
+        idx_freq = next((i for i, c in enumerate(cab)
+                         if any(k in c.lower() for k in ["frequência", "frequencia", "ocorrência", "ocorrencia", "quantidade"])),
+                        len(cab) - 1)
+        idx_cat = 0 if idx_freq != 0 else 1
+        dados = {}
+        for r in corpo:
+            if len(r) <= max(idx_freq, idx_cat):
+                continue
+            m = re.search(r"\d+", r[idx_freq])
+            if m and r[idx_cat]:
+                dados[r[idx_cat]] = dados.get(r[idx_cat], 0) + float(m.group())
+        if not dados:
+            return None
+        return pd.Series(dados, name="Frequência")
+    except Exception:
+        return None
+
+
+# ==========================================
+# AUXILIARES VISUAIS (tema, KPIs, gráficos)
+# ==========================================
+PALETA = {
+    "azul": "#60A5FA", "azul_claro": "#38BDF8", "verde": "#34D399",
+    "laranja": "#FBBF24", "vermelho": "#F87171", "roxo": "#A78BFA",
+    "teal": "#2DD4BF", "cinza": "#94A3B8",
+}
+COR_STATUS = {
+    "Concluídas": "#34D399",
+    "Programadas": "#60A5FA",
+    "Pendentes / Abertas": "#F87171",
+    "Canceladas": "#64748B",
+}
+CFG_PLOT = {"displayModeBar": False, "scrollZoom": False}
+def moeda_curta(v):
+    v = float(v or 0)
+    if abs(v) >= 1e6:
+        return f"R$ {v / 1e6:.1f} mi".replace(".", ",")
+    if abs(v) >= 1e3:
+        return f"R$ {v / 1e3:.1f} mil".replace(".", ",")
+    return formatar_moeda_br(v)
+
+def calcular_conformidade(n_conc, n_pend):
+    """Conformidade = finalizadas ÷ (finalizadas + pendentes) × 100.
+    Programadas e canceladas ficam fora do cálculo."""
+    base = n_conc + n_pend
+    return n_conc / base * 100 if base else np.nan
+
+def estilizar(fig, altura=340, legenda=True):
+    """Tema único para todos os gráficos (escuro, executivo, pt-BR)."""
+    fig.update_layout(
+        template="plotly_dark", height=altura,
+        margin=dict(t=20, b=10, l=10, r=10),
+        font=dict(family="Inter, Segoe UI, sans-serif", size=12, color="#CBD5E1"),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        separators=",.", showlegend=legenda,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, title_text="",
+                    font=dict(color="#CBD5E1")),
+        hoverlabel=dict(bgcolor="#16213A", bordercolor="#334155",
+                        font=dict(size=12, color="#E2E8F0")),
+    )
+    fig.update_xaxes(showgrid=False, fixedrange=True, linecolor="#334155",
+                     tickfont=dict(color="#94A3B8"), title_font=dict(color="#94A3B8"))
+    fig.update_yaxes(gridcolor="#1F2A44", fixedrange=True, zeroline=False,
+                     tickfont=dict(color="#94A3B8"), title_font=dict(color="#94A3B8"))
+    return fig
+
+def mostrar(fig, key=None, selecionavel=False):
+    kw = dict(config=CFG_PLOT, theme=None)
+    if key:
+        kw["key"] = key
+    if selecionavel:
+        kw["on_select"] = "rerun"
+    try:
+        return st.plotly_chart(fig, width="stretch", **kw)
+    except TypeError:
+        return st.plotly_chart(fig, use_container_width=True, **kw)
+
+def secao(titulo):
+    st.markdown(f'<div class="section-title">{titulo}</div>', unsafe_allow_html=True)
+
+def titulo_grafico(titulo, nota=""):
+    st.markdown(f'<div class="chart-title">{titulo}</div>', unsafe_allow_html=True)
+    if nota:
+        st.markdown(f'<div class="chart-note">{nota}</div>', unsafe_allow_html=True)
+
+def card_kpi(titulo, valor, cor, sub="", delta=None, inverso=False):
+    """delta em %. inverso=True => subir é ruim (ex.: custo, volume de OS)."""
+    chip = ""
+    if delta is not None and not pd.isna(delta):
+        bom = (delta <= 0) if inverso else (delta >= 0)
+        seta = "▲" if delta > 0 else ("▼" if delta < 0 else "■")
+        cor_d = "#34D399" if bom else "#F87171"
+        txt = f"{abs(delta):.1f}".replace(".", ",")
+        chip = f'<span class="kpi-delta" style="color:{cor_d};">{seta} {txt}% vs mês ant.</span>'
+    return (f'<div class="kpi-card" style="border-left-color:{cor};">'
+            f'<div class="kpi-title">{titulo}</div>'
+            f'<div class="kpi-value" style="color:{cor};">{valor}</div>'
+            f'<div class="kpi-sub">{sub}{chip}</div></div>')
+
+def _fmt_int(n):
+    return f"{int(n):,}".replace(",", ".")
+
+def _fmt_pct(v):
+    return "—" if pd.isna(v) else f"{v:.1f}%".replace(".", ",")
+
+def _mostrar_tabela(df_tab, cfg):
+    try:
+        st.dataframe(df_tab, width="stretch", hide_index=True, column_config=cfg)
+    except TypeError:
+        st.dataframe(df_tab, use_container_width=True, hide_index=True, column_config=cfg)
+
+def _barras_horizontais(nomes, series, altura, empilhar=False, sufixo=None, meta=None):
+    """series = lista de (nome_serie, valores, cor). Retorna a figura já estilizada."""
+    fig = go.Figure()
+    for nome_s, valores, cor in series:
+        kw = {}
+        if not empilhar:
+            kw = dict(text=[(f"{v:.1f}%".replace(".", ",") if sufixo == "%" else _fmt_int(v)) for v in valores],
+                      textposition="outside", cliponaxis=False)
+        fig.add_bar(x=valores, y=nomes, name=nome_s, orientation="h", marker_color=cor, **kw)
+    if empilhar:
+        fig.update_layout(barmode="stack")
+    if meta is not None:
+        fig.add_vline(x=meta, line_dash="dash", line_color="#F1F5F9", line_width=2)
+    estilizar(fig, altura, legenda=empilhar)
+    fig.update_yaxes(automargin=True, title_text="")
+    fig.update_xaxes(showgrid=True, gridcolor="#1F2A44")
+    if sufixo == "%":
+        fig.update_xaxes(range=[0, 115], ticksuffix="%")
+    return fig
+
+def _lider(serie):
+    s = serie.dropna()
+    if s.empty:
+        return None
+    vc = s.value_counts()
+    return vc.index[0], int(vc.iloc[0])
+
+
+TEM_CUSTO = False   # ligado quando o CSV traz colunas de custo (o CSV atual não traz)
+CORES_SEQ = px.colors.qualitative.Set2
+
+
+def abreviar(txt, n=52):
+    txt = re.sub(r"\s+", " ", str(txt)).strip()
+    return txt if len(txt) <= n else txt[:n - 1] + "…"
+
+
+def gerar_destaques(d: pd.DataFrame, col_foco=None) -> list:
+    """Frases automáticas para leitura rápida da diretoria."""
+    itens, total = [], len(d)
+    if total and d["CATEGORIA_NLP"].notna().any():
+        top = d["CATEGORIA_NLP"].value_counts()
+        itens.append(f"🏷️ Categoria líder: <b>{_esc(str(top.index[0]))}</b> ({top.iloc[0] / total * 100:.0f}% das OS)")
+    if col_foco and col_foco in d.columns and d[col_foco].notna().any():
+        top = d[col_foco].value_counts()
+        itens.append(f"🏢 Maior demanda: <b>{_esc(abreviar(top.index[0], 60))}</b> ({top.iloc[0]} OS)")
+    if d["MES_REF"].notna().any():
+        m = d["MES_REF"].value_counts().idxmax()
+        itens.append(f"📅 Mês de pico: <b>{m:%m/%Y}</b>")
+    pend = d[d["STATUS_GRUPO"] == "Pendentes / Abertas"]
+    n30 = int((pend["IDADE_DIAS"] > 30).sum())
+    if n30:
+        itens.append(f"⏳ <b>{n30}</b> OS pendentes há mais de 30 dias")
+    n_atr = int(d["ATRASADA"].sum())
+    if n_atr:
+        itens.append(f"🚨 <b>{n_atr}</b> OS atrasadas (execução prevista vencida)")
+    if d["CUSTO_TOT"].sum() > 0:
+        c = d.groupby("CATEGORIA_NLP")["CUSTO_TOT"].sum().sort_values(ascending=False)
+        itens.append(f"💰 Maior custo: <b>{_esc(str(c.index[0]))}</b> ({moeda_curta(c.iloc[0])})")
+    return itens[:6]
+
+
+def _sel_pareto():
+    v = st.session_state.get("select_item_pareto_direto", "")
+    st.session_state["item_pareto_ativo"] = None if str(v).startswith("--") else v
+
+
+def _fechar_pareto():
+    st.session_state["item_pareto_ativo"] = None
+    st.session_state["select_item_pareto_direto"] = "-- Ou selecione o item aqui --"
+
+
+def _limpar_pareto_ao_trocar_eixo():
+    st.session_state["item_pareto_ativo"] = None
+    st.session_state["select_item_pareto_direto"] = "-- Ou selecione o item aqui --"
+
+
+# ==========================================
+# NAVEGAÇÃO ENTRE ABAS
+# ==========================================
+def desenhar_navegacao():
+    if "aba_ativa" not in st.session_state:
+        st.session_state.aba_ativa = "dash"
+    ativa = st.session_state.aba_ativa
+
+    # (chave, rótulo, limpa pesquisa/relatório ao entrar?)
+    itens = [
+        ("dash", "📊 Dashboard Geral", True),
+        ("unidades", "🏢 Todas as Unidades", True),
+        ("busca", "🔍 Pesquisa & Relatórios", False),
+        ("nlp", "🏷️ Classificação (NLP)", True),
+        ("chat", "💬 Chat Inteligente", True),
+    ]
+    with st.container(key="nav_abas"):
+        colunas = st.columns(len(itens))
+        for col, (chave, rotulo, limpar) in zip(colunas, itens):
+            with col:
+                if st.button(rotulo, key=f"nav_{chave}", use_container_width=True,
+                             type="primary" if ativa == chave else "secondary"):
+                    st.session_state.aba_ativa = chave
+                    if limpar:
+                        st.session_state.termo_pesquisa = ""
+                        if "relatorio_gerado" in st.session_state:
+                            del st.session_state.relatorio_gerado
+                    st.rerun()
+
+
+# ==========================================
+# PAINEL GERAL DE UNIDADES (CONSULTA GERAL) — unidades vindas da coluna `unidade`
+# ==========================================
+META_CONFORMIDADE = 85
+LIMITE_ATENCAO = 60
+CSS_PAINEL = """
+<style>
+.un-card { background: var(--surface); border: 1px solid var(--border); border-top: 4px solid #60A5FA;
+    border-radius: 12px; padding: 14px 16px; margin-bottom: 6px; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+.un-card:hover { background: var(--surface-2); }
+.un-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.un-name { font-weight: 700; font-size: 1rem; color: #F1F5F9; line-height: 1.25; }
+.un-badge { font-size: .68rem; font-weight: 700; border: 1px solid; border-radius: 999px;
+    padding: 2px 10px; white-space: nowrap; }
+.un-conf { font-size: 2rem; font-weight: 800; line-height: 1.1; margin-top: 8px; }
+.un-conf small { font-size: .7rem; font-weight: 600; color: var(--muted); letter-spacing: .06em;
+    text-transform: uppercase; margin-left: 6px; }
+.un-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: #1F2A44; margin: 8px 0 12px; }
+.un-bar span { display: block; height: 100%; }
+.un-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.un-ml { font-size: .66rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.un-mv { font-size: 1.05rem; font-weight: 700; color: var(--text); }
+.un-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);
+    font-size: .78rem; color: var(--muted); line-height: 1.6; }
+.un-foot b { color: var(--text-2); }
+.un-empty { margin-top: 10px; font-size: .82rem; color: var(--muted); min-height: 9.5rem; }
+/* Card inteiro clicável (o clique é ligado por JS abaixo; sem JS, o botão "Abrir dashboard" continua visível) */
+[class*="st-key-cardun_"] { gap: 0 !important; cursor: pointer; }
+[class*="st-key-cardun_"]:hover .un-card { background: var(--surface-2); border-color: var(--accent);
+    box-shadow: 0 8px 20px rgba(0,0,0,.5); }
+body.cards-js [class*="st-key-cardun_"] [data-testid="stElementContainer"]:has(button),
+body.cards-js [class*="st-key-cardun_"] .element-container:has(button) { display: none !important; }
+.un-legenda { display: flex; flex-wrap: wrap; gap: 14px; font-size: .8rem; color: var(--muted); margin: 4px 0 12px; }
+.un-legenda i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; }
+</style>
+"""
+def _situacao(total, conf):
+    if total == 0 or pd.isna(conf):
+        return "Sem OS no período", PALETA["cinza"]
+    if conf >= META_CONFORMIDADE:
+        return "Dentro da meta", PALETA["verde"]
+    if conf >= LIMITE_ATENCAO:
+        return "Atenção", PALETA["laranja"]
+    return "Crítico", PALETA["vermelho"]
+
+
+
+def _metricas_unidade(d):
+    hoje = pd.Timestamp.today().normalize()
     total = len(d)
-    concl = int((d["STATUS_GRUPO"] == "Concluídas").sum())
-    pend = int((d["STATUS_GRUPO"] == "Pendentes / Abertas").sum())
-    prog = int((d["STATUS_GRUPO"] == "Programadas").sum())
-    canc = int((d["STATUS_GRUPO"] == "Canceladas").sum())
-    taxa = (concl / total * 100) if total else 0
-    tempo = d["TEMPO_ATENDIMENTO_DIAS"].mean() if "TEMPO_ATENDIMENTO_DIAS" in d else np.nan
+    cont = d["STATUS_GRUPO"].value_counts()
+    n_conc = int(cont.get("Concluídas", 0))
+    n_prog = int(cont.get("Programadas", 0))
+    n_pend = int(cont.get("Pendentes / Abertas", 0))
+    n_canc = int(cont.get("Canceladas", 0))
 
-    k = st.columns(5)
-    k[0].metric("Total de OS", f"{total:,}".replace(",", "."))
-    k[1].metric("Concluídas", f"{concl:,}".replace(",", "."))
-    k[2].metric("Pendentes / abertas", f"{pend:,}".replace(",", "."))
-    k[3].metric("Taxa de conclusão", f"{taxa:.1f}%".replace(".", ","))
-    k[4].metric("Tempo médio", "—" if pd.isna(tempo) else f"{tempo:.1f} dias".replace(".", ","))
+    pend = d[d["STATUS_GRUPO"] == "Pendentes / Abertas"]
+    pend30 = int(((hoje - pend["ABERTO EM"]).dt.days > 30).sum()) if not pend.empty else 0
 
-    c1,c2 = st.columns(2)
+    conf = calcular_conformidade(n_conc, n_pend)
+    tempo = d["TEMPO_DIAS"].mean() if total and d["TEMPO_DIAS"].notna().any() else np.nan
+    ultima = d["ABERTO EM"].max() if total else pd.NaT
+    sit, cor = _situacao(total, conf)
+
+    return {
+        "total": total, "conc": n_conc, "prog": n_prog, "pend": n_pend, "canc": n_canc,
+        "pend30": pend30, "conf": conf, "tempo": tempo,
+        "atras": int(d["ATRASADA"].sum()),
+        "mat": float(d["CUSTO_MAT"].sum()), "moe": float(d["CUSTO_MOE"].sum()),
+        "custo": float(d["CUSTO_TOT"].sum()),
+        "setor": _lider(d["CATEGORIA_NLP"]), "tipo": _lider(d["TIPO DE MANUTENÇÃO"]),
+        "ultima": ultima, "sit": sit, "cor": cor,
+    }
+
+
+def _card_unidade_html(nome, m, erro=""):
+    if m["total"] == 0:
+        return (f'<div class="un-card" style="border-top-color:{m["cor"]};">'
+                f'<div class="un-head"><span class="un-name">{_esc(nome)}</span>'
+                f'<span class="un-badge" style="color:{m["cor"]};">{m["sit"]}</span></div>'
+                f'<div class="un-empty">Nenhuma OS encontrada para o período selecionado.</div></div>')
+
+    total = m["total"]
+    segmentos = "".join(
+        f'<span style="width:{n / total * 100:.2f}%;background:{COR_STATUS[g]};" title="{g}: {n}"></span>'
+        for g, n in [("Concluídas", m["conc"]), ("Programadas", m["prog"]),
+                     ("Pendentes / Abertas", m["pend"]), ("Canceladas", m["canc"])] if n)
+
+    tempo_txt = f"{m['tempo']:.1f} d".replace(".", ",") if pd.notna(m["tempo"]) else "N/A"
+    ultimo = ("Custo total", moeda_curta(m["custo"])) if TEM_CUSTO else ("Atrasadas", _fmt_int(m["atras"]))
+    metricas = [
+        ("Total OS", _fmt_int(total)), ("Concluídas", _fmt_int(m["conc"])), ("Backlog", _fmt_int(m["pend"])),
+        ("Pend. > 30 d", _fmt_int(m["pend30"])), ("Tempo médio", tempo_txt), ultimo,
+    ]
+    grade = "".join(f'<div><div class="un-ml">{t}</div><div class="un-mv">{v}</div></div>' for t, v in metricas)
+
+    setor = f'{_esc(str(m["setor"][0]))} ({m["setor"][1]})' if m["setor"] else "—"
+    tipo = f'{_esc(str(m["tipo"][0]))} ({m["tipo"][1]})' if m["tipo"] else "—"
+    ultima = f"{m['ultima']:%d/%m/%Y}" if pd.notna(m["ultima"]) else "—"
+
+    return (f'<div class="un-card" style="border-top-color:{m["cor"]};">'
+            f'<div class="un-head"><span class="un-name">{_esc(nome)}</span>'
+            f'<span class="un-badge" style="color:{m["cor"]};">{m["sit"]}</span></div>'
+            f'<div class="un-conf" style="color:{m["cor"]};">{_fmt_pct(m["conf"])}<small>conformidade</small></div>'
+            f'<div class="un-bar">{segmentos}</div>'
+            f'<div class="un-grid">{grade}</div>'
+            f'<div class="un-foot">🏷️ Categoria líder: <b>{setor}</b><br>'
+            f'🛠️ Tipo líder: <b>{tipo}</b><br>📅 Última OS aberta: <b>{ultima}</b></div></div>')
+
+
+def _abrir_unidade(nome):
+    """Callback do botão do card: seleciona a unidade na barra lateral e abre o Dashboard Geral."""
+    st.session_state["unidade_sel"] = nome
+    st.session_state.aba_ativa = "dash"
+    st.session_state.pop("relatorio_gerado", None)
+    st.session_state.termo_pesquisa = ""
+
+
+
+def renderizar_painel_unidades(base_perm, unidades):
+    st.markdown(CSS_PAINEL, unsafe_allow_html=True)
+
+    st.markdown(
+        f'<div class="hero"><div><div class="hero-title">Painel Geral das Unidades</div>'
+        f'<div class="hero-sub">Consulta geral · indicadores de todas as unidades lado a lado · '
+        f'fonte: coluna <i>unidade</i> do OrdemServico.csv</div></div>'
+        f'<div class="hero-badge">{len(unidades)} unidades · {_fmt_int(len(base_perm))} OS</div></div>',
+        unsafe_allow_html=True)
+
+    # ---------- Controles ----------
+    datas = base_perm["ABERTO EM"].dropna()
+    c1, c2, c3, c4 = st.columns([2, 1.3, 1.4, 1])
+    data_ini = data_fim = None
     with c1:
-        st.markdown("##### Ordens por situação")
-        vc = d["STATUS_GRUPO"].value_counts().rename_axis("Situação").reset_index(name="Quantidade")
-        if not vc.empty:
-            fig = px.pie(vc, names="Situação", values="Quantidade", hole=.48)
-            st.plotly_chart(chart_layout(fig,340), use_container_width=True)
-    with c2:
-        st.markdown("##### Ordens por prioridade")
-        if "PRIORIDADE" in d.columns:
-            x = d["PRIORIDADE"].fillna("Não informado").value_counts().rename_axis("Prioridade").reset_index(name="Quantidade")
-            fig = px.bar(x, x="Prioridade", y="Quantidade", color="Prioridade", text="Quantidade")
-            st.plotly_chart(chart_layout(fig,340), use_container_width=True)
-
-    c1,c2 = st.columns(2)
-    with c1:
-        st.markdown("##### Evolução mensal das OS")
-        if "ANO_MES" in d.columns and d["ANO_MES"].notna().any():
-            x = d.dropna(subset=["ANO_MES"]).groupby("ANO_MES").size().reset_index(name="OS")
-            x["Mês"] = x["ANO_MES"].astype(str)
-            fig = px.line(x, x="Mês", y="OS", markers=True)
-            st.plotly_chart(chart_layout(fig,350), use_container_width=True)
+        if not datas.empty:
+            padrao = (datas.min().date(), datas.max().date())
+            periodo = st.date_input("Período (data de abertura da OS)", value=padrao, format="DD/MM/YYYY")
+            data_ini, data_fim = periodo if isinstance(periodo, tuple) and len(periodo) == 2 else padrao
         else:
-            st.info("Não há datas de abertura válidas para a evolução mensal.")
+            st.info("A base não possui datas de abertura válidas.")
     with c2:
-        st.markdown("##### OS por tipo de manutenção")
-        if "TIPO_MANUTENCAO" in d.columns:
-            x = d["TIPO_MANUTENCAO"].fillna("Não informado").value_counts().head(12).rename_axis("Tipo").reset_index(name="OS")
-            fig = px.bar(x, x="OS", y="Tipo", orientation="h", text="OS")
-            fig.update_yaxes(categoryorder="total ascending")
-            st.plotly_chart(chart_layout(fig,350), use_container_width=True)
-
-    c1,c2 = st.columns(2)
-    with c1:
-        st.markdown("##### Tipos de falha")
-        if "TIPO_FALHA" in d.columns:
-            x = d["TIPO_FALHA"].fillna("Não informado").value_counts().head(12).rename_axis("Falha").reset_index(name="OS")
-            fig = px.bar(x, x="OS", y="Falha", orientation="h", text="OS")
-            fig.update_yaxes(categoryorder="total ascending")
-            st.plotly_chart(chart_layout(fig,380), use_container_width=True)
-    with c2:
-        st.markdown("##### Categorias identificadas por NLP")
-        x = d["CATEGORIA_NLP"].value_counts().rename_axis("Categoria").reset_index(name="OS")
-        fig = px.treemap(x, path=["Categoria"], values="OS")
-        st.plotly_chart(chart_layout(fig,380), use_container_width=True)
-
-    c1,c2 = st.columns(2)
-    with c1:
-        st.markdown("##### Causas mais registradas")
-        if "CAUSA_DEFEITO" in d.columns:
-            x = d["CAUSA_DEFEITO"].fillna("Não informado").value_counts().head(10).rename_axis("Causa").reset_index(name="OS")
-            fig = px.bar(x, x="OS", y="Causa", orientation="h")
-            fig.update_yaxes(categoryorder="total ascending")
-            st.plotly_chart(chart_layout(fig,350), use_container_width=True)
-    with c2:
-        st.markdown("##### Soluções aplicadas")
-        if "SOLUCAO_DEFEITO" in d.columns:
-            x = d["SOLUCAO_DEFEITO"].fillna("Não informado").value_counts().head(10).rename_axis("Solução").reset_index(name="OS")
-            fig = px.bar(x, x="OS", y="Solução", orientation="h")
-            fig.update_yaxes(categoryorder="total ascending")
-            st.plotly_chart(chart_layout(fig,350), use_container_width=True)
-
-    st.markdown("##### Tempo de atendimento por tipo de falha")
-    if d["TEMPO_ATENDIMENTO_DIAS"].notna().any() and "TIPO_FALHA" in d.columns:
-        x = d.groupby("TIPO_FALHA")["TEMPO_ATENDIMENTO_DIAS"].mean().dropna().sort_values().reset_index()
-        fig = px.bar(x, x="TEMPO_ATENDIMENTO_DIAS", y="TIPO_FALHA", orientation="h",
-                     labels={"TEMPO_ATENDIMENTO_DIAS":"Dias médios","TIPO_FALHA":"Tipo de falha"})
-        st.plotly_chart(chart_layout(fig,380), use_container_width=True)
-    else:
-        st.info("Não há dados suficientes de datas para calcular o tempo médio de atendimento.")
-
-
-# ---------------------------------------------------------------------
-# 2. COMPARATIVO DE UNIDADES
-# ---------------------------------------------------------------------
-with abas[1]:
-    st.subheader("Comparativo operacional entre unidades")
-    comp = df.copy()
-    if periodo_sel and len(periodo_sel) == 2 and "DATA_ABERTURA" in comp:
-        ini, fim = pd.Timestamp(periodo_sel[0]), pd.Timestamp(periodo_sel[1]) + pd.Timedelta(days=1)
-        comp = comp[comp["DATA_ABERTURA"].between(ini, fim) | comp["DATA_ABERTURA"].isna()]
-    linhas = []
-    for un, g in comp.groupby("UNIDADE", dropna=False):
-        n = len(g)
-        nc = int((g["STATUS_GRUPO"] == "Concluídas").sum())
-        linhas.append({
-            "Unidade": str(un), "Total OS": n, "Concluídas": nc,
-            "Pendentes": int((g["STATUS_GRUPO"] == "Pendentes / Abertas").sum()),
-            "Programadas": int((g["STATUS_GRUPO"] == "Programadas").sum()),
-            "Canceladas": int((g["STATUS_GRUPO"] == "Canceladas").sum()),
-            "Conclusão (%)": round(nc/n*100,1) if n else 0,
-            "Tempo médio (dias)": round(g["TEMPO_ATENDIMENTO_DIAS"].mean(),1) if g["TEMPO_ATENDIMENTO_DIAS"].notna().any() else np.nan,
-            "Prioridade alta": int(g["PRIORIDADE"].astype(str).str.contains("ALTA",case=False,na=False).sum()) if "PRIORIDADE" in g else 0,
-        })
-    resumo = pd.DataFrame(linhas).sort_values("Total OS", ascending=False)
-    st.dataframe(resumo, use_container_width=True, hide_index=True)
-    tabela_download(resumo, "comparativo_unidades.csv")
-    if not resumo.empty:
-        c1,c2 = st.columns(2)
-        with c1:
-            fig = px.bar(resumo, x="Unidade", y="Total OS", color="Unidade", text="Total OS")
-            st.plotly_chart(chart_layout(fig,380), use_container_width=True)
-        with c2:
-            fig = px.bar(resumo.sort_values("Conclusão (%)"), x="Conclusão (%)", y="Unidade",
-                         orientation="h", text="Conclusão (%)")
-            st.plotly_chart(chart_layout(fig,380), use_container_width=True)
-    st.caption("O comparativo usa a base completa, sem o filtro de uma unidade. O período selecionado é respeitado.")
-
-
-# ---------------------------------------------------------------------
-# 3. NLP E PROBLEMAS
-# ---------------------------------------------------------------------
-with abas[2]:
-    st.subheader("Classificação de problemas e análise de recorrência")
-    categorias = ["Todas"] + sorted(d["CATEGORIA_NLP"].dropna().unique().tolist())
-    cat = st.selectbox("Categoria", categorias, key="nlp_categoria")
-    dc = d if cat == "Todas" else d[d["CATEGORIA_NLP"] == cat]
-    st.metric("Ordens na seleção", len(dc))
-    c1,c2 = st.columns(2)
-    for col, title, container in [
-        ("SINTOMA","Sintomas mais frequentes",c1),
-        ("CAUSA_DEFEITO","Causas mais frequentes",c2),
-    ]:
-        with container:
-            st.markdown(f"##### {title}")
-            if col in dc.columns:
-                x = dc[col].fillna("Não informado").value_counts().head(15).rename_axis("Descrição").reset_index(name="OS")
-                fig = px.bar(x, x="OS", y="Descrição", orientation="h", text="OS")
-                fig.update_yaxes(categoryorder="total ascending")
-                st.plotly_chart(chart_layout(fig,400), use_container_width=True)
-    st.markdown("##### Ranking de observações de abertura")
-    if "OBSERVACAO_ABERTURA" in dc.columns:
-        x = dc["OBSERVACAO_ABERTURA"].dropna().astype(str).str.strip()
-        x = x[x.ne("")]
-        rank = x.value_counts().head(30).rename_axis("Observação").reset_index(name="Ocorrências")
-        st.dataframe(rank, use_container_width=True, hide_index=True)
-    st.markdown("##### Ordens de serviço da categoria")
-    st.dataframe(dc, use_container_width=True, hide_index=True)
-    tabela_download(dc, "ordens_categoria.csv")
-
-
-# ---------------------------------------------------------------------
-# 4. PESQUISA E RELATÓRIO IA
-# ---------------------------------------------------------------------
-with abas[3]:
-    st.subheader("Pesquisa textual e relatório executivo com IA")
-    termo = st.text_input("Pesquisar em observação, sintoma, causa, solução, falha ou plano de manutenção")
-    if termo:
-        campos = [c for c in ["TEXTO_BUSCA","CODIGO_OS","UNIDADE","SOLICITANTE"] if c in d.columns]
-        mascara = pd.Series(False, index=d.index)
-        q = termo.casefold()
-        for c in campos:
-            mascara |= d[c].fillna("").astype(str).str.casefold().str.contains(re.escape(q), na=False)
-        resultado = d[mascara]
-    else:
-        resultado = d.iloc[0:0]
-    st.write(f"**{len(resultado):,} registros encontrados**".replace(",", "."))
-    if not resultado.empty:
-        st.dataframe(resultado, use_container_width=True, hide_index=True)
-        tabela_download(resultado, "resultado_pesquisa_os.csv")
-        if st.button("🤖 Gerar relatório executivo com IA", type="primary"):
-            with st.spinner("Analisando os registros selecionados..."):
-                prompt = (
-                    "Elabore um relatório executivo técnico com: síntese dos dados, principais "
-                    "problemas, recorrências, distribuição por unidade/status/prioridade, causas e "
-                    "soluções observadas, limitações da base e recomendações preventivas. "
-                    "Inclua números somente quando constarem do contexto. "
-                    f"\nTermo pesquisado: {termo}"
-                )
-                st.session_state["relatorio_os"] = chamar_ia(prompt, resultado, api_key)
-                st.session_state["relatorio_os_termo"] = termo
-    if st.session_state.get("relatorio_os"):
-        st.markdown("---")
-        st.markdown(f"### Relatório: {st.session_state.get('relatorio_os_termo','')}")
-        st.markdown(st.session_state["relatorio_os"])
-
-
-# ---------------------------------------------------------------------
-# 5. CHAT INTELIGENTE
-# ---------------------------------------------------------------------
-with abas[4]:
-    st.subheader("Chat inteligente sobre as Ordens de Serviço")
-    st.caption("A IA recebe apenas os dados correspondentes aos filtros globais aplicados.")
-    if "chat_os" not in st.session_state:
-        st.session_state["chat_os"] = []
-    c1,c2 = st.columns([4,1])
-    with c2:
-        if st.button("🧹 Limpar conversa", use_container_width=True):
-            st.session_state["chat_os"] = []
+        filtro_sit = st.selectbox("Situação", ["Todas", "Crítico", "Atenção", "Dentro da meta", "Sem OS no período"])
+    with c3:
+        ordem = st.selectbox("Ordenar por", ["Nome (A–Z)", "Menor conformidade", "Maior nº de OS",
+                                             "Maior backlog", "Maior custo"])
+    with c4:
+        st.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
+        if st.button("🔄 Atualizar dados", use_container_width=True, key="painel_atualizar"):
+            carregar_base.clear()
+            preparar_base.clear()
             st.rerun()
-    with st.form("form_pergunta_os", clear_on_submit=True):
-        pergunta = st.text_input("Faça uma pergunta sobre a base",
-            placeholder="Ex.: Quais unidades possuem mais OS pendentes?")
-        enviar = st.form_submit_button("Enviar", type="primary", use_container_width=True)
-    if enviar and pergunta.strip():
-        hist = st.session_state["chat_os"]
-        with st.spinner("Consultando a base e elaborando a resposta..."):
-            resposta = chamar_ia(pergunta.strip(), d, api_key, hist)
-        hist.extend([{"role":"user","content":pergunta.strip()},
-                     {"role":"assistant","content":resposta}])
-        st.session_state["chat_os"] = hist[-12:]
-    for msg in st.session_state["chat_os"]:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+
+    df_p = base_perm
+    if data_ini is not None:
+        dt = df_p["ABERTO EM"].dt.date
+        df_p = df_p[(dt >= data_ini) & (dt <= data_fim)]
+
+    # ---------- Métricas por unidade ----------
+    registros = []
+    for u in unidades:
+        d = df_p[df_p["UNIDADE"] == u]
+        registros.append({"nome": u, "m": _metricas_unidade(d), "erro": "",
+                          "tipos": d["TIPO DE MANUTENÇÃO"].value_counts(),
+                          "prio": d["PRIORIDADE"].value_counts()})
+
+    # ---------- Consolidado ----------
+    geral = _metricas_unidade(df_p)
+    tempo_geral = f"{geral['tempo']:.1f} dias".replace(".", ",") if pd.notna(geral["tempo"]) else "N/A"
+    n_crit = sum(1 for r in registros if r["m"]["sit"] == "Crítico")
+    n_ativas = sum(1 for r in registros if r["m"]["total"] > 0)
+    k = st.columns(6)
+    ultimo_card = (card_kpi("Custo total", moeda_curta(geral["custo"]), PALETA["vermelho"],
+                            f"Mat. {moeda_curta(geral['mat'])} · MO {moeda_curta(geral['moe'])}")
+                   if TEM_CUSTO else
+                   card_kpi("Atrasadas", _fmt_int(geral["atras"]), PALETA["vermelho"],
+                            "execução prevista vencida"))
+    cards = [
+        card_kpi("Unidades monitoradas", _fmt_int(n_ativas), PALETA["azul"],
+                 f"{n_crit} em situação crítica" if n_crit else "nenhuma em situação crítica"),
+        card_kpi("Total de OS", _fmt_int(geral["total"]), PALETA["azul_claro"], "todas as unidades"),
+        card_kpi("Conformidade geral", _fmt_pct(geral["conf"]), geral["cor"],
+                 f"{_fmt_int(geral['conc'])} concl. ÷ ({_fmt_int(geral['conc'])} + {_fmt_int(geral['pend'])} pend.) · meta ≥ {META_CONFORMIDADE}%"),
+        card_kpi("Backlog", _fmt_int(geral["pend"]), PALETA["roxo"], f"{_fmt_int(geral['pend30'])} há mais de 30 dias"),
+        card_kpi("Tempo médio", tempo_geral, PALETA["teal"], "previsto → finalização"),
+        ultimo_card,
+    ]
+    for col, card in zip(k, cards):
+        with col:
+            st.markdown(card, unsafe_allow_html=True)
+
+    # ---------- Destaques automáticos ----------
+    ativas = [r for r in registros if r["m"]["total"] > 0 and pd.notna(r["m"]["conf"])]
+    if ativas:
+        melhor = max(ativas, key=lambda r: r["m"]["conf"])
+        pior = min(ativas, key=lambda r: r["m"]["conf"])
+        maior_vol = max(ativas, key=lambda r: r["m"]["total"])
+        maior_bl = max(ativas, key=lambda r: r["m"]["pend30"])
+        maior_atr = max(ativas, key=lambda r: r["m"]["atras"])
+        chips = [
+            f"🏆 Melhor conformidade: <b>{_esc(melhor['nome'])}</b> ({_fmt_pct(melhor['m']['conf'])})",
+            f"⚠️ Menor conformidade: <b>{_esc(pior['nome'])}</b> ({_fmt_pct(pior['m']['conf'])})",
+            f"📦 Maior volume: <b>{_esc(maior_vol['nome'])}</b> ({_fmt_int(maior_vol['m']['total'])} OS)",
+        ]
+        if maior_bl["m"]["pend30"]:
+            chips.append(f"⏳ Mais OS pendentes há +30 dias: <b>{_esc(maior_bl['nome'])}</b> ({_fmt_int(maior_bl['m']['pend30'])})")
+        if maior_atr["m"]["atras"]:
+            chips.append(f"🚨 Mais OS atrasadas: <b>{_esc(maior_atr['nome'])}</b> ({_fmt_int(maior_atr['m']['atras'])})")
+        if TEM_CUSTO:
+            maior_custo = max(ativas, key=lambda r: r["m"]["custo"])
+            if maior_custo["m"]["custo"] > 0:
+                chips.append(f"💰 Maior custo: <b>{_esc(maior_custo['nome'])}</b> ({moeda_curta(maior_custo['m']['custo'])})")
+        st.markdown('<div class="insights">' + "".join(f'<span class="chip">{t}</span>' for t in chips) + '</div>',
+                    unsafe_allow_html=True)
+
+    # ---------- Filtro de situação e ordenação ----------
+    if filtro_sit != "Todas":
+        registros = [r for r in registros if r["m"]["sit"] == filtro_sit]
+
+    def chave_ordem(r):
+        m = r["m"]
+        if ordem == "Menor conformidade":
+            tem = bool(m["total"]) and pd.notna(m["conf"])
+            return (0 if tem else 1, m["conf"] if tem else 0, r["nome"])
+        if ordem == "Maior nº de OS":
+            return (0, -m["total"], r["nome"])
+        if ordem == "Maior backlog":
+            return (0, -m["pend"], r["nome"])
+        if ordem == "Maior custo":
+            return (0, -(m["custo"] if TEM_CUSTO else m["atras"]), r["nome"])
+        return (0, 0, r["nome"])
+
+    registros.sort(key=chave_ordem)
+
+    # ---------- Cartões ----------
+    secao("🏢 Unidades")
+    legenda = "".join(f'<span><i style="background:{c};"></i>{g}</span>' for g, c in COR_STATUS.items())
+    st.markdown(f'<div class="un-legenda">{legenda}<span>· A barra mostra a divisão das OS por status · clique no card para abrir o dashboard da unidade</span></div>',
+                unsafe_allow_html=True)
+
+    if not registros:
+        st.info("Nenhuma unidade corresponde ao filtro de situação selecionado.")
+    for i in range(0, len(registros), 3):
+        cols = st.columns(3)
+        for j, r in enumerate(registros[i:i + 3]):
+            with cols[j]:
+                with st.container(key=f"cardun_{i + j}"):
+                    st.markdown(_card_unidade_html(r["nome"], r["m"], r["erro"]), unsafe_allow_html=True)
+                    st.button("Abrir dashboard", key=f"abrir_{i + j}", use_container_width=True,
+                              help=f"Abrir o dashboard de {r['nome']}",
+                              on_click=_abrir_unidade, args=(r["nome"],))
+
+    # ---------- Clique em qualquer ponto do card ----------
+    # O botão de cada card fica oculto; um clique em qualquer lugar do card aciona esse botão.
+    import streamlit.components.v1 as components
+    components.html("""
+    <script>
+    (function () {
+      var doc = window.parent.document;
+      doc.body.classList.add('cards-js');
+      if (doc.__cardClick) doc.removeEventListener('click', doc.__cardClick, true);
+      doc.__cardClick = function (e) {
+        var t = e.target;
+        if (!t || !t.closest) return;
+        var box = t.closest('[class*="st-key-cardun_"]');
+        if (!box || t.closest('button')) return;
+        var b = box.querySelector('button');
+        if (b) b.click();
+      };
+      doc.addEventListener('click', doc.__cardClick, true);
+    })();
+    </script>
+    """, height=0)
+
+    # ---------- Comparativo ----------
+    comp = [r for r in registros if r["m"]["total"] > 0]
+    if comp:
+        secao("📊 Comparativo entre unidades")
+        altura = max(340, 30 * len(comp) + 90)
+
+        g1, g2 = st.columns(2)
+        with g1:
+            titulo_grafico("Conformidade por unidade", f"Linha tracejada = meta de {META_CONFORMIDADE}%")
+            ordenado = sorted([r for r in comp if pd.notna(r["m"]["conf"])], key=lambda r: r["m"]["conf"])
+            if ordenado:
+                fig = _barras_horizontais(
+                    [r["nome"] for r in ordenado],
+                    [("Conformidade", [r["m"]["conf"] for r in ordenado], [r["m"]["cor"] for r in ordenado])],
+                    altura, sufixo="%", meta=META_CONFORMIDADE)
+                mostrar(fig, key="painel_conformidade")
+            else:
+                st.info("Sem OS concluídas/pendentes para calcular a conformidade.")
+        with g2:
+            titulo_grafico("OS por unidade e status", "Volume total dividido por situação")
+            ordenado = sorted(comp, key=lambda r: r["m"]["total"])
+            nomes = [r["nome"] for r in ordenado]
+            series = [(g, [r["m"][c] for r in ordenado], COR_STATUS[g])
+                      for g, c in [("Concluídas", "conc"), ("Programadas", "prog"),
+                                   ("Pendentes / Abertas", "pend"), ("Canceladas", "canc")]]
+            fig = _barras_horizontais(nomes, series, altura, empilhar=True)
+            mostrar(fig, key="painel_status")
+
+        g3, g4 = st.columns(2)
+        with g3:
+            titulo_grafico("Mix por tipo de manutenção", "Corretivas, checklists, roteiros e melhorias por unidade")
+            ordenado = sorted(comp, key=lambda r: r["m"]["total"])
+            nomes = [r["nome"] for r in ordenado]
+            tipos = sorted({t for r in ordenado for t in r["tipos"].index})
+            series = [(t, [int(r["tipos"].get(t, 0)) for r in ordenado], CORES_SEQ[i % len(CORES_SEQ)])
+                      for i, t in enumerate(tipos)]
+            fig = _barras_horizontais(nomes, series, altura, empilhar=True)
+            mostrar(fig, key="painel_tipos")
+        with g4:
+            titulo_grafico("Backlog antigo", "OS pendentes há mais de 30 dias")
+            ordenado = sorted(comp, key=lambda r: r["m"]["pend30"])
+            if sum(r["m"]["pend30"] for r in ordenado) > 0:
+                fig = _barras_horizontais(
+                    [r["nome"] for r in ordenado],
+                    [("Pendentes > 30 dias", [r["m"]["pend30"] for r in ordenado], PALETA["vermelho"])],
+                    altura)
+                mostrar(fig, key="painel_backlog")
+            else:
+                st.success("Nenhuma OS pendente há mais de 30 dias nas unidades exibidas. 🎉")
+
+        g5, g6 = st.columns(2)
+        with g5:
+            titulo_grafico("OS atrasadas", "Execução prevista vencida e ainda não concluídas")
+            ordenado = sorted(comp, key=lambda r: r["m"]["atras"])
+            if sum(r["m"]["atras"] for r in ordenado) > 0:
+                fig = _barras_horizontais(
+                    [r["nome"] for r in ordenado],
+                    [("Atrasadas", [r["m"]["atras"] for r in ordenado], PALETA["laranja"])], altura)
+                mostrar(fig, key="painel_atrasadas")
+            else:
+                st.success("Nenhuma OS atrasada nas unidades exibidas. 🎉")
+        with g6:
+            if TEM_CUSTO:
+                titulo_grafico("Custo por unidade", "Materiais + mão de obra externa")
+                ordenado = sorted(comp, key=lambda r: r["m"]["custo"])
+                fig = _barras_horizontais(
+                    [r["nome"] for r in ordenado],
+                    [("Materiais", [r["m"]["mat"] for r in ordenado], PALETA["azul"]),
+                     ("Mão de obra externa", [r["m"]["moe"] for r in ordenado], PALETA["laranja"])],
+                    altura, empilhar=True)
+                fig.update_xaxes(tickprefix="R$ ")
+                mostrar(fig, key="painel_custo")
+            else:
+                titulo_grafico("OS por prioridade", "Distribuição das prioridades por unidade")
+                ordenado = sorted(comp, key=lambda r: r["m"]["total"])
+                cor_p = {"ALTA": PALETA["vermelho"], "MEDIA": PALETA["laranja"], "MÉDIA": PALETA["laranja"],
+                         "BAIXA": PALETA["verde"]}
+                prios = sorted({p for r in ordenado for p in r["prio"].index})
+                series = [(p, [int(r["prio"].get(p, 0)) for r in ordenado], cor_p.get(p, PALETA["cinza"]))
+                          for p in prios]
+                fig = _barras_horizontais([r["nome"] for r in ordenado], series, altura, empilhar=True)
+                mostrar(fig, key="painel_prioridade")
+
+    # ---------- Tabela detalhada ----------
+    secao("📋 Tabela detalhada")
+    linhas = []
+    for r in registros:
+        m = r["m"]
+        linha = {
+            "Unidade": r["nome"], "Situação": m["sit"], "OS": m["total"], "Concluídas": m["conc"],
+            "Programadas": m["prog"], "Pendentes": m["pend"], "Canceladas": m["canc"],
+            "Atrasadas": m["atras"], "Pend. > 30 dias": m["pend30"],
+            "Conformidade (%)": None if pd.isna(m["conf"]) else round(m["conf"], 1),
+            "Tempo médio (dias)": None if pd.isna(m["tempo"]) else round(m["tempo"], 1),
+        }
+        if TEM_CUSTO:
+            linha.update({"Custo materiais": m["mat"], "Custo mão de obra": m["moe"], "Custo total": m["custo"]})
+        linha.update({
+            "Categoria líder": m["setor"][0] if m["setor"] else None,
+            "Tipo líder": m["tipo"][0] if m["tipo"] else None,
+            "Última OS": None if pd.isna(m["ultima"]) else m["ultima"].strftime("%d/%m/%Y"),
+        })
+        linhas.append(linha)
+    df_tab = pd.DataFrame(linhas)
+    cfg = {"Conformidade (%)": st.column_config.ProgressColumn("Conformidade", min_value=0, max_value=100, format="%.1f%%")}
+    if TEM_CUSTO:
+        for c in ("Custo materiais", "Custo mão de obra", "Custo total"):
+            cfg[c] = st.column_config.NumberColumn(c, format="R$ %.2f")
+    _mostrar_tabela(df_tab, cfg)
+    st.download_button("⬇️ Baixar tabela (CSV)",
+                       df_tab.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+                       file_name="painel_unidades.csv", mime="text/csv", key="painel_download")
 
 
-# ---------------------------------------------------------------------
-# 6. BASE COMPLETA
-# ---------------------------------------------------------------------
-with abas[5]:
-    st.subheader("Base de dados — registros completos")
-    st.caption("As colunas originais do CSV são preservadas. Os campos auxiliares aparecem ao final.")
-    busca = st.text_input("Localizar qualquer conteúdo nos registros", key="busca_base_completa")
-    base_view = d
-    if busca:
-        m = pd.Series(False, index=base_view.index)
-        for c in base_view.columns:
-            if base_view[c].dtype == "object" or str(base_view[c].dtype).startswith("string"):
-                m |= base_view[c].astype(str).str.contains(re.escape(busca), case=False, na=False)
-        base_view = base_view[m]
-    st.write(f"**{len(base_view):,} registros exibidos**".replace(",", "."))
-    st.dataframe(base_view, use_container_width=True, hide_index=True, height=600)
-    tabela_download(base_view, "base_ordens_servico_filtrada.csv")
-    st.download_button(
-        "⬇️ Exportar base original completa",
-        df.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
-        file_name="OrdemServico_completa.csv", mime="text/csv", use_container_width=True,
+# ==========================================
+# INTERFACE GRÁFICA (BARRA LATERAL)
+# ==========================================
+st.sidebar.title("⚙️ Configurações")
+
+st.sidebar.markdown(f"👤 Logado como: **{st.session_state.get('usuario_atual', 'Usuário')}**")
+
+if st.sidebar.button("🚪 Sair", use_container_width=True, type="secondary"):
+    st.session_state.autenticado = False
+    st.session_state.usuario_atual = ""
+    st.session_state.precisa_trocar_senha = False
+    st.session_state.pop("unidade_sel", None)
+    st.session_state.pop("relatorio_gerado", None)
+    st.rerun()
+
+with st.sidebar.expander("🔑 Alterar minha senha"):
+    with st.form("form_alterar_senha", clear_on_submit=True):
+        senha_atual = st.text_input("Senha atual", type="password")
+        senha_nova = st.text_input(f"Nova senha (mín. {MIN_SENHA})", type="password")
+        senha_conf = st.text_input("Confirme a nova senha", type="password")
+        if st.form_submit_button("Salvar nova senha", use_container_width=True):
+            try:
+                ok_atual, _ = _conferir_login(st.session_state.get("usuario_atual", ""), senha_atual)
+            except Exception as e:
+                ok_atual = False
+                st.error(f"Não foi possível consultar as senhas salvas: {e}")
+            if not ok_atual:
+                st.error("Senha atual incorreta.")
+            else:
+                erro = _definir_nova_senha(st.session_state.get("usuario_atual", ""), senha_nova, senha_conf)
+                st.error(erro) if erro else st.success("✅ Senha alterada.")
+
+st.sidebar.markdown("---")
+
+groq_api_key_input = ""
+try:
+    if hasattr(st, "secrets") and "GROQ_API_KEY" in st.secrets:
+        groq_api_key_input = st.secrets["GROQ_API_KEY"]
+except Exception:
+    pass
+
+if not groq_api_key_input and os.path.exists("groq_api_key.txt"):
+    try:
+        with open("groq_api_key.txt", "r", encoding="utf-8") as f:
+            groq_api_key_input = f.read().strip()
+    except Exception:
+        pass
+
+
+def _acesso_bruto(usuario):
+    """Lê [PERMISSOES] do secrets: usuario = ["HOTEL", "CEP ZONA NORTE"] ou ["*"] (todas as unidades)."""
+    try:
+        perm = dict(st.secrets["PERMISSOES"]) if hasattr(st, "secrets") and "PERMISSOES" in st.secrets else {}
+    except Exception:
+        perm = {}
+    acesso = perm.get(usuario)
+    if acesso is None:
+        return []
+    return [acesso] if isinstance(acesso, str) else list(acesso)
+
+
+def unidades_permitidas_do_usuario(usuario, todas):
+    """Usuário sem entrada em [PERMISSOES] não enxerga nenhuma unidade."""
+    acesso = _acesso_bruto(usuario)
+    if "*" in acesso:
+        return list(todas)
+    liberadas = {_norm(a) for a in acesso}
+    return [u for u in todas if _norm(u) in liberadas]
+
+
+usuario_logado = st.session_state.get("usuario_atual", "")
+acesso_total = "*" in _acesso_bruto(usuario_logado)
+
+# ---------- Base de dados (OrdemServico.csv) ----------
+st.sidebar.markdown("---")
+st.sidebar.subheader("🗂️ Base de dados")
+# Envio manual de arquivo só para quem tem acesso a todas as unidades
+arquivo_carregado = (st.sidebar.file_uploader("Enviar OrdemServico.csv manualmente", type=["csv", "xls", "xlsx"])
+                     if acesso_total else None)
+if st.sidebar.button("🔄 Recarregar dados", use_container_width=True, key="side_recarregar"):
+    carregar_base.clear()
+    preparar_base.clear()
+    st.rerun()
+
+url_base = ""
+try:
+    if hasattr(st, "secrets") and "BASE_OS_URL" in st.secrets:
+        url_base = st.secrets["BASE_OS_URL"]
+except Exception:
+    pass
+
+_caminho_local = caminho_local_existente()
+_mtime = os.path.getmtime(_caminho_local) if _caminho_local else 0
+df_bruto, origem_base, erro_base = carregar_base(
+    url_base,
+    arquivo_carregado.getvalue() if arquivo_carregado is not None else None,
+    arquivo_carregado.name if arquivo_carregado is not None else "",
+    _caminho_local, _mtime)
+
+if erro_base or df_bruto is None:
+    st.error(f"❌ {erro_base or 'Não foi possível carregar a base.'}")
+    st.stop()
+
+try:
+    base_total = preparar_base(df_bruto)
+except Exception as e:
+    st.error(f"❌ A base não está no formato esperado: {e}")
+    st.stop()
+
+TEM_CUSTO = bool(base_total["CUSTO_TOT"].sum() > 0)
+
+# ---------- Unidades (coluna `unidade` do CSV) ----------
+st.sidebar.markdown("---")
+st.sidebar.subheader("📂 Seleção de Unidade")
+
+unidades_base = base_total["UNIDADE"].value_counts().index.tolist()
+unidades_ok = unidades_permitidas_do_usuario(usuario_logado, unidades_base)
+
+if not unidades_ok:
+    st.error("🔒 Seu usuário não tem nenhuma unidade liberada. Peça ao administrador para configurar o acesso "
+             "([PERMISSOES] no secrets, usando os nomes da coluna unidade do CSV).")
+    st.stop()
+
+# "VISÃO GERAL" reúne todas as unidades que o usuário pode ver (aparece quando há 2 ou mais)
+lista_unidades = ([VISAO_GERAL] if len(unidades_ok) > 1 else []) + unidades_ok
+
+# Garante que uma seleção antiga (de outro login) não fique fora da lista permitida
+if st.session_state.get("unidade_sel") not in lista_unidades:
+    st.session_state.pop("unidade_sel", None)
+
+unidade_escolhida = st.sidebar.selectbox("Escolha a Unidade", lista_unidades, key="unidade_sel")
+base_perm = base_total[base_total["UNIDADE"].isin(unidades_ok)]
+st.sidebar.caption(f"Fonte: {origem_base} · {len(base_total):,} OS na base".replace(",", "."))
+
+# ==========================================
+# CORPO PRINCIPAL DO APLICATIVO
+# ==========================================
+if 'termo_pesquisa' not in st.session_state:
+    st.session_state.termo_pesquisa = ""
+
+if 'mensagens_chat' not in st.session_state:
+    st.session_state.mensagens_chat = []
+
+def limpar_pesquisa():
+    if "relatorio_gerado" in st.session_state:
+        del st.session_state.relatorio_gerado
+    if "termo_relatorio" in st.session_state:
+        del st.session_state.termo_relatorio
+
+
+coluna_comentario = "OBSERVAÇÃO ABERTURA"
+col_tipo_servico = "TIPO DE MANUTENÇÃO"
+
+# --- Aba "Todas as Unidades": independe da unidade selecionada na barra lateral ---
+if st.session_state.get("aba_ativa") == "unidades":
+    desenhar_navegacao()
+    st.markdown("---")
+    renderizar_painel_unidades(base_perm, unidades_ok)
+    st.stop()
+
+df = (base_perm if unidade_escolhida == VISAO_GERAL else base_perm[base_perm["UNIDADE"] == unidade_escolhida]).copy()
+if st.session_state.get("_unidade_ant") != unidade_escolhida:
+    st.session_state["_unidade_ant"] = unidade_escolhida
+    st.session_state["item_pareto_ativo"] = None
+    st.session_state["select_item_pareto_direto"] = "-- Ou selecione o item aqui --"
+if df.empty:
+    st.info("📂 Nenhuma OS encontrada para a unidade selecionada.")
+    st.stop()
+
+# ==========================================
+# FILTROS DO DASHBOARD
+# ==========================================
+st.sidebar.markdown("---")
+st.sidebar.subheader("🎯 Filtros Dashboard")
+
+df_filtrado_dashboard = df.copy()
+
+lista_status = ["Todos"] + sorted(df["STATUS"].dropna().unique())
+status_escolhido = st.sidebar.selectbox("Filtrar por Status", lista_status)
+if status_escolhido != "Todos":
+    df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard["STATUS"] == status_escolhido]
+
+# 🛠️ Tipo de manutenção (valores reais da base: CORRETIVA PROGRAMADA, CORRETIVA EMERGENCIAL, CHECKLIST, ROTEIRO, MELHORIA)
+lista_tipos = ["Todos"] + df[col_tipo_servico].value_counts().index.tolist()
+tipo_escolhido = st.sidebar.selectbox("Filtrar por Tipo", lista_tipos)
+if tipo_escolhido != "Todos":
+    df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard[col_tipo_servico] == tipo_escolhido]
+
+# Prioridade
+ordem_prio = {"ALTA": 0, "MEDIA": 1, "MÉDIA": 1, "BAIXA": 2}
+lista_prio = ["Todas"] + sorted(df["PRIORIDADE"].dropna().unique(), key=lambda p: ordem_prio.get(p, 9))
+prio_escolhida = st.sidebar.selectbox("Filtrar por Prioridade", lista_prio)
+if prio_escolhida != "Todas":
+    df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard["PRIORIDADE"] == prio_escolhida]
+
+# 📅 Período
+st.sidebar.markdown("---")
+st.sidebar.markdown("### 📅 Filtrar por Período")
+
+OPCOES_DATA = {"Execução prevista": "EXEC. PREVISTA", "Abertura": "ABERTO EM", "Finalização": "FINALIZAÇÃO"}
+base_data = st.sidebar.radio("Período baseado em", list(OPCOES_DATA), key="base_data_periodo",
+                             help="Para OS programadas, use 'Execução prevista' (padrão): mostra o que será executado no intervalo.")
+coluna_data = OPCOES_DATA[base_data]
+datas_ref = df[coluna_data].dropna()
+
+if not datas_ref.empty:
+    data_minima, data_maxima = datas_ref.min(), datas_ref.max()
+    periodo_selecionado = st.sidebar.date_input(
+        label="Selecione o intervalo (Início / Fim):",
+        value=(data_minima.date(), data_maxima.date()),
+        min_value=data_minima.date(),
+        max_value=data_maxima.date(),
+        format="DD/MM/YYYY",
+        key=f"periodo_{coluna_data}_{unidade_escolhida}",
     )
 
+    if isinstance(periodo_selecionado, tuple) and len(periodo_selecionado) == 2:
+        data_inicio, data_fim = periodo_selecionado
+
+        # Só filtra se o usuário estreitou o intervalo; com o período completo, nenhuma OS é descartada
+        if (data_inicio, data_fim) != (data_minima.date(), data_maxima.date()):
+            incluir_sem_data = st.sidebar.checkbox(f"Incluir OS sem data ({base_data.lower()})", value=True)
+            datas = df_filtrado_dashboard[coluna_data]
+            mask_periodo = (datas.dt.date >= data_inicio) & (datas.dt.date <= data_fim)
+            if incluir_sem_data:
+                mask_periodo = mask_periodo | datas.isna()
+            df_filtrado_dashboard = df_filtrado_dashboard[mask_periodo].copy()
+
+        st.sidebar.success(f"Período: {data_inicio.strftime('%d/%m/%Y')} até {data_fim.strftime('%d/%m/%Y')}")
+else:
+    st.sidebar.info(f"Coluna de data ('{coluna_data}') sem valores nesta unidade.")
+
+# ==========================================
+# NAVEGAÇÃO POR BOTÕES (COM LIMPEZA DE ESTADO)
+# ==========================================
+desenhar_navegacao()
 st.markdown("---")
-st.caption("Gestão de Ordens de Serviço SENAC · Os indicadores são recalculados a partir do CSV carregado.")
+
+
+def _nova_geracao_top10():
+    st.session_state["_gen_top10"] = st.session_state.get("_gen_top10", 0) + 1
+
+
+def _sel_pareto_cb():
+    _sel_pareto()
+    _nova_geracao_top10()
+
+
+def _fechar_pareto_cb():
+    _fechar_pareto()
+    _nova_geracao_top10()
+
+
+def _trocar_eixo_cb():
+    _limpar_pareto_ao_trocar_eixo()
+    _nova_geracao_top10()
+
+
+def barras_top(serie, titulo_key, cor, n=8, altura=320, texto_fn=None):
+    """Ranking horizontal simples (top n) de uma coluna categórica."""
+    s = serie.dropna().astype(str)
+    if s.empty:
+        st.info("Sem dados registrados para este indicador no período.")
+        return
+    t = s.value_counts().head(n).reset_index()
+    t.columns = ["Item", "Quantidade"]
+    t["Rotulo"] = t["Item"].map(lambda x: abreviar(x, 40))
+    fig = px.bar(t, x="Quantidade", y="Rotulo", orientation="h", text="Quantidade")
+    fig.update_traces(marker_color=cor, textposition="outside", cliponaxis=False)
+    estilizar(fig, altura, legenda=False)
+    fig.update_yaxes(categoryorder="total ascending", title_text="")
+    fig.update_xaxes(visible=False)
+    mostrar(fig, key=titulo_key)
+
+
+# ==========================================
+# CONTEÚDO DE CADA SEÇÃO
+# ==========================================
+if st.session_state.aba_ativa == "dash":
+    d = df_filtrado_dashboard
+    total_os = len(d)
+
+    if total_os == 0:
+        st.warning("Nenhuma OS encontrada para os filtros selecionados.")
+        st.stop()
+
+    hoje = pd.Timestamp.today().normalize()
+    fmt_int = _fmt_int
+
+    # ---------- Faixa executiva ----------
+    if d["ABERTO EM"].notna().any():
+        periodo_txt = f"{d['ABERTO EM'].min():%d/%m/%Y} a {d['ABERTO EM'].max():%d/%m/%Y}"
+    else:
+        periodo_txt = "—"
+    st.markdown(
+        f'<div class="hero"><div>'
+        f'<div class="hero-title">Painel Executivo da Manutenção</div>'
+        f'<div class="hero-sub">{_esc(unidade_escolhida)} · Abertura: {periodo_txt}</div></div>'
+        f'<div class="hero-badge">{fmt_int(total_os)} OS no período</div></div>',
+        unsafe_allow_html=True)
+
+    # ---------- Indicadores ----------
+    cont = d["STATUS_GRUPO"].value_counts()
+    n_conc = int(cont.get("Concluídas", 0))
+    n_prog = int(cont.get("Programadas", 0))
+    n_pend = int(cont.get("Pendentes / Abertas", 0))
+    n_canc = int(cont.get("Canceladas", 0))
+    pct_conc = n_conc / total_os * 100                    # só informativo (% concluídas do total)
+    conf_os = calcular_conformidade(n_conc, n_pend)       # conformidade = finalizadas ÷ (finalizadas + pendentes)
+    conf_val = 0.0 if pd.isna(conf_os) else conf_os
+    conf_txt = "—" if pd.isna(conf_os) else f"{conf_os:.1f}%".replace(".", ",")
+
+    custo_mat, custo_moe = d["CUSTO_MAT"].sum(), d["CUSTO_MOE"].sum()
+    custo_tot = custo_mat + custo_moe
+
+    tempo_medio = d["TEMPO_DIAS"].mean()
+    tempo_txt = f"{tempo_medio:.1f} dias".replace(".", ",") if pd.notna(tempo_medio) else "N/A"
+    n_atras = int(d["ATRASADA"].sum())
+
+    delta_os = delta_custo = None
+    base_m = d.dropna(subset=["MES_REF"])
+    s_os = base_m.groupby("MES_REF").size().sort_index()
+    if len(s_os) >= 2 and s_os.iloc[-2] > 0:
+        delta_os = (s_os.iloc[-1] / s_os.iloc[-2] - 1) * 100
+    if TEM_CUSTO:
+        s_c = base_m.groupby("MES_REF")["CUSTO_TOT"].sum().sort_index()
+        if len(s_c) >= 2 and s_c.iloc[-2] > 0:
+            delta_custo = (s_c.iloc[-1] / s_c.iloc[-2] - 1) * 100
+
+    k = st.columns(6)
+    card6 = (card_kpi("Custo total", moeda_curta(custo_tot), PALETA["vermelho"],
+                      f"Mat. {moeda_curta(custo_mat)} · MO {moeda_curta(custo_moe)}", delta_custo, inverso=True)
+             if TEM_CUSTO else
+             card_kpi("Atrasadas", fmt_int(n_atras), PALETA["vermelho"], "execução prevista vencida"))
+    cards = [
+        card_kpi("Total de OS", fmt_int(total_os), PALETA["azul"], "no período", delta_os, inverso=True),
+        card_kpi("Concluídas", fmt_int(n_conc), PALETA["verde"], f"{pct_conc:.1f}% do total".replace(".", ",")),
+        card_kpi("Backlog", fmt_int(n_pend), PALETA["roxo"], f"{fmt_int(n_prog)} programadas"),
+        card_kpi("Conformidade", conf_txt, PALETA["azul_claro"],
+                 f"{fmt_int(n_conc)} concl. ÷ ({fmt_int(n_conc)} + {fmt_int(n_pend)} pend.)"),
+        card_kpi("Tempo médio", tempo_txt, PALETA["teal"], "previsto → finalização"),
+        card6,
+    ]
+    for col, html in zip(k, cards):
+        with col:
+            st.markdown(html, unsafe_allow_html=True)
+
+    # Segunda linha de indicadores (informações extras da base)
+    abertas = d["STATUS_GRUPO"].isin(["Pendentes / Abertas", "Programadas"])
+    n_alta = int(((d["PRIORIDADE"] == "ALTA") & abertas).sum())
+    n_emerg = int(d[col_tipo_servico].str.contains("EMERG", na=False).sum())
+    tr = d["TEMPO_RESOLUCAO_DIAS"].mean()
+    tr_txt = f"{tr:.1f} dias".replace(".", ",") if pd.notna(tr) else "N/A"
+    k2 = st.columns(4)
+    cards2 = [
+        card_kpi("Canceladas", fmt_int(n_canc), PALETA["cinza"], f"{n_canc / total_os * 100:.1f}% do total".replace(".", ",")),
+        card_kpi("Prioridade ALTA em aberto", fmt_int(n_alta), PALETA["laranja"], "pendentes + programadas"),
+        card_kpi("Tempo de resolução", tr_txt, PALETA["azul_claro"], "abertura → finalização"),
+        card_kpi("Corretivas emergenciais", fmt_int(n_emerg), PALETA["vermelho"],
+                 f"{n_emerg / total_os * 100:.1f}% do total".replace(".", ",")),
+    ]
+    st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+    for col, html in zip(k2, cards2):
+        with col:
+            st.markdown(html, unsafe_allow_html=True)
+
+    # ---------- Destaques automáticos ----------
+    dimensoes = {"Plano de manutenção": "PLANO DE MANUTENÇÃO", "Categoria (NLP)": "CATEGORIA_NLP",
+                 "Solicitante": "SOLICITANTE", "Tipo de falha": "TIPO DE FALHA", "Sintoma": "SINTOMA"}
+    if unidade_escolhida == VISAO_GERAL:
+        dimensoes = {"Unidade": "UNIDADE", **dimensoes}
+    dimensoes = {k_: v for k_, v in dimensoes.items() if v in d.columns and d[v].notna().any()}
+    col_foco = "UNIDADE" if unidade_escolhida == VISAO_GERAL else "PLANO DE MANUTENÇÃO"
+
+    destaques = gerar_destaques(d, col_foco)
+    if destaques:
+        st.markdown('<div class="insights">' + "".join(f'<span class="chip">{t}</span>' for t in destaques) + '</div>',
+                    unsafe_allow_html=True)
+
+    # =================================================================
+    # 1) SITUAÇÃO ATUAL — gauge + rosca de status + rosca por tipo
+    # =================================================================
+    secao("🎯 Situação atual")
+    g1, g2, g3 = st.columns(3)
+
+    with g1:
+        titulo_grafico("Conformidade geral", "Meta sugerida: ≥ 85%")
+        cor_g = PALETA["verde"] if conf_val >= 85 else (PALETA["laranja"] if conf_val >= 60 else PALETA["vermelho"])
+        fig_g = go.Figure(go.Indicator(
+            mode="gauge+number", value=conf_val,
+            number={"suffix": "%", "valueformat": ".1f", "font": {"size": 38, "color": cor_g}},
+            gauge={"axis": {"range": [0, 100], "tickwidth": 1, "tickcolor": "#64748B",
+                            "tickfont": {"color": "#94A3B8"}},
+                   "bar": {"color": cor_g, "thickness": 0.28},
+                   "bgcolor": "#16213A", "borderwidth": 0,
+                   "steps": [{"range": [0, 60], "color": "rgba(248,113,113,.22)"},
+                             {"range": [60, 85], "color": "rgba(251,191,36,.22)"},
+                             {"range": [85, 100], "color": "rgba(52,211,153,.22)"}],
+                   "threshold": {"line": {"color": "#F1F5F9", "width": 3}, "thickness": 0.8, "value": 85}}))
+        estilizar(fig_g, 280, legenda=False)
+        fig_g.update_layout(margin=dict(t=30, b=0, l=20, r=20))
+        mostrar(fig_g, key="dash_gauge")
+
+    with g2:
+        titulo_grafico("Distribuição por status")
+        df_st = d["STATUS_GRUPO"].value_counts().reset_index()
+        df_st.columns = ["Status", "Quantidade"]
+        fig_st = px.pie(df_st, names="Status", values="Quantidade", hole=0.62,
+                        color="Status", color_discrete_map=COR_STATUS)
+        fig_st.update_traces(textinfo="percent", textposition="outside", sort=False,
+                             marker=dict(line=dict(color="#0B1220", width=2)))
+        fig_st.add_annotation(text=f"<b>{fmt_int(total_os)}</b><br>OS", showarrow=False, font=dict(size=20, color="#F1F5F9"))
+        estilizar(fig_st, 420)
+        fig_st.update_layout(legend=dict(orientation="h", y=-0.05, x=0.5, xanchor="center", yanchor="top"))
+        mostrar(fig_st, key="dash_status")
+
+    with g3:
+        titulo_grafico("Mix por tipo de manutenção")
+        df_tp = d[col_tipo_servico].astype(str).str.strip().value_counts().head(6).reset_index()
+        df_tp.columns = ["Tipo", "Quantidade"]
+        fig_tp = px.pie(df_tp, names="Tipo", values="Quantidade", hole=0.62,
+                        color_discrete_sequence=px.colors.qualitative.Set2)
+        fig_tp.update_traces(textinfo="percent", textposition="outside",
+                             marker=dict(line=dict(color="#0B1220", width=2)))
+        fig_tp.add_annotation(text=f"<b>{len(df_tp)}</b><br>tipos", showarrow=False, font=dict(size=18, color="#F1F5F9"))
+        estilizar(fig_tp, 420)
+        fig_tp.update_layout(legend=dict(orientation="h", y=-0.05, x=0.5, xanchor="center", yanchor="top"))
+        mostrar(fig_tp, key="dash_tipo")
+
+    # =================================================================
+    # 2) EVOLUÇÃO & BACKLOG
+    # =================================================================
+    secao("📈 Evolução e backlog")
+    e1, e2 = st.columns([2, 1])
+
+    with e1:
+        titulo_grafico("OS por mês e % de conclusão", "Barras = volume por status · Linha = % concluído no mês")
+        if base_m["MES_REF"].notna().any():
+            agr = base_m.groupby(["MES_REF", "STATUS_GRUPO"]).size().reset_index(name="Qtd")
+            fig_ev = make_subplots(specs=[[{"secondary_y": True}]])
+            for g in ["Concluídas", "Programadas", "Pendentes / Abertas", "Canceladas"]:
+                sub = agr[agr["STATUS_GRUPO"] == g]
+                if not sub.empty:
+                    fig_ev.add_bar(x=sub["MES_REF"], y=sub["Qtd"], name=g,
+                                   marker_color=COR_STATUS[g], secondary_y=False)
+            tot_m = base_m.groupby("MES_REF").size()
+            conc_m = (base_m[base_m["STATUS_GRUPO"] == "Concluídas"].groupby("MES_REF").size()
+                      .reindex(tot_m.index, fill_value=0))
+            pct_m = conc_m / tot_m * 100
+            fig_ev.add_scatter(x=pct_m.index, y=pct_m.values, name="% concluído",
+                               mode="lines+markers", line=dict(color=PALETA["azul"], width=3),
+                               marker=dict(size=7), secondary_y=True)
+            estilizar(fig_ev, 360)
+            fig_ev.update_layout(barmode="stack")
+            fig_ev.update_xaxes(tickformat="%m/%Y")
+            fig_ev.update_yaxes(title_text="OS", secondary_y=False)
+            fig_ev.update_yaxes(range=[0, 105], ticksuffix="%", showgrid=False, secondary_y=True)
+            mostrar(fig_ev, key="dash_evolucao")
+        else:
+            st.info("Coluna de data indisponível para a evolução temporal.")
+
+    with e2:
+        titulo_grafico("Idade do backlog", "OS pendentes por tempo em aberto")
+        pend = d[d["STATUS_GRUPO"] == "Pendentes / Abertas"]
+        if not pend.empty and pend["ABERTO EM"].notna().any():
+            idade = (hoje - pend["ABERTO EM"]).dt.days.dropna()
+            faixas = ["0–7 dias", "8–30 dias", "31–90 dias", "> 90 dias"]
+            cats = pd.cut(idade, bins=[-1, 7, 30, 90, 10 ** 6], labels=faixas)
+            qtds = [int((cats == f).sum()) for f in faixas]
+            fig_ag = go.Figure(go.Bar(x=faixas, y=qtds, text=qtds, textposition="outside",
+                                      marker_color=["#34D399", "#FBBF24", "#FB923C", "#F87171"]))
+            estilizar(fig_ag, 360, legenda=False)
+            fig_ag.update_yaxes(showgrid=False, visible=False)
+            fig_ag.update_traces(cliponaxis=False)
+            mostrar(fig_ag, key="dash_aging")
+        else:
+            st.success("Nenhuma OS pendente no período. 🎉")
+
+    titulo_grafico("OS por mês e tipo de manutenção", "Volume mensal dividido por tipo (corretiva, checklist, roteiro, melhoria)")
+    if base_m["MES_REF"].notna().any():
+        agt = base_m.groupby(["MES_REF", col_tipo_servico]).size().reset_index(name="Qtd")
+        fig_mt = px.bar(agt, x="MES_REF", y="Qtd", color=col_tipo_servico,
+                        color_discrete_sequence=px.colors.qualitative.Set2)
+        estilizar(fig_mt, 320)
+        fig_mt.update_layout(barmode="stack")
+        fig_mt.update_xaxes(tickformat="%m/%Y", title_text="")
+        fig_mt.update_yaxes(title_text="OS")
+        mostrar(fig_mt, key="dash_mes_tipo")
+
+    # =================================================================
+    # 3) ONDE ESTÃO OS PROBLEMAS
+    # =================================================================
+    secao("🏢 Onde estão os problemas")
+    p1, p2 = st.columns(2)
+    col_dim = None
+
+    with p1:
+        if dimensoes:
+            dim_nome = st.selectbox("Agrupar o ranking por", list(dimensoes), key=f"dim_top10_{unidade_escolhida}",
+                                    on_change=_trocar_eixo_cb)
+            col_dim = dimensoes[dim_nome]
+            titulo_grafico(f"Top 10 — {dim_nome}", "Clique numa barra para abrir o Diagrama de Pareto")
+            df_top = d[col_dim].dropna().astype(str).value_counts().head(10).reset_index()
+            df_top.columns = ["Item", "Quantidade"]
+            df_top["Rotulo"] = df_top["Item"].map(abreviar)
+            mapa_rotulos = dict(zip(df_top["Rotulo"], df_top["Item"]))
+            fig_set = px.bar(df_top, x="Quantidade", y="Rotulo", orientation="h",
+                             color="Quantidade", color_continuous_scale=[[0, "#1E3A8A"], [1, "#60A5FA"]], text="Quantidade")
+            fig_set.update_traces(textposition="outside", cliponaxis=False)
+            fig_set.update_coloraxes(showscale=False)
+            estilizar(fig_set, 380, legenda=False)
+            fig_set.update_yaxes(categoryorder="total ascending", title_text="")
+            fig_set.update_xaxes(visible=False)
+
+            evento = mostrar(fig_set, key=f"grafico_top10_{st.session_state.get('_gen_top10', 0)}", selecionavel=True)
+            try:
+                pts = evento.get("selection", {}).get("points", [])
+                if pts:
+                    y = pts[0].get("y")
+                    st.session_state["item_pareto_ativo"] = mapa_rotulos.get(y, y)
+            except Exception:
+                pass
+
+            opcoes = ["-- Ou selecione o item aqui --"] + sorted(d[col_dim].dropna().astype(str).unique())
+            if st.session_state.get("select_item_pareto_direto") not in opcoes:
+                st.session_state["select_item_pareto_direto"] = opcoes[0]
+            st.selectbox("📊 Seleção rápida para o Diagrama de Pareto:", options=opcoes,
+                         key="select_item_pareto_direto", on_change=_sel_pareto_cb)
+        else:
+            st.info("Sem dados para montar o ranking.")
+
+    with p2:
+        titulo_grafico("Mapa de categorias (NLP)", "Área proporcional ao nº de OS")
+        df_cat = d["CATEGORIA_NLP"].value_counts().reset_index()
+        df_cat.columns = ["Categoria", "Quantidade"]
+        fig_tm = px.treemap(df_cat, path=["Categoria"], values="Quantidade",
+                            color="Quantidade", color_continuous_scale=[[0, "#134E4A"], [1, "#2DD4BF"]])
+        fig_tm.update_traces(texttemplate="<b>%{label}</b><br>%{value}",
+                             textfont=dict(size=13, color="#F8FAFC"),
+                             marker=dict(cornerradius=4, line=dict(width=2, color="#0B1220")))
+        fig_tm.update_coloraxes(showscale=False)
+        estilizar(fig_tm, 380, legenda=False)
+        fig_tm.update_layout(margin=dict(t=10, b=10, l=0, r=0))
+        mostrar(fig_tm, key="dash_treemap")
+
+    # =================================================================
+    # 4) PRIORIDADE E TIPO DE FALHA
+    # =================================================================
+    secao("⚡ Prioridade e tipo de falha")
+    q1, q2 = st.columns(2)
+    with q1:
+        titulo_grafico("Prioridade × status", "Volume por prioridade, dividido por situação da OS")
+        ap = d.groupby(["PRIORIDADE", "STATUS_GRUPO"]).size().reset_index(name="Qtd")
+        if not ap.empty:
+            fig_pr = px.bar(ap, x="PRIORIDADE", y="Qtd", color="STATUS_GRUPO", color_discrete_map=COR_STATUS,
+                            category_orders={"PRIORIDADE": ["ALTA", "MEDIA", "MÉDIA", "BAIXA"]})
+            estilizar(fig_pr, 340)
+            fig_pr.update_layout(barmode="stack")
+            fig_pr.update_xaxes(title_text="")
+            fig_pr.update_yaxes(title_text="OS")
+            mostrar(fig_pr, key="dash_prioridade")
+        else:
+            st.info("Sem prioridade registrada.")
+    with q2:
+        titulo_grafico("Tipo de falha (disciplina)", "Somente OS com tipo de falha informado")
+        barras_top(d["TIPO DE FALHA"], "dash_tipo_falha", PALETA["roxo"], n=8, altura=340)
+
+    # =================================================================
+    # 5) ANÁLISE DE FALHAS (SINTOMA / CAUSA / SOLUÇÃO)
+    # =================================================================
+    secao("🔧 Análise de falhas (corretivas)")
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        titulo_grafico("Sintomas")
+        barras_top(d["SINTOMA"], "dash_sintoma", PALETA["laranja"])
+    with f2:
+        titulo_grafico("Causas do defeito")
+        barras_top(d["CAUSA DO DEFEITO"], "dash_causa", PALETA["vermelho"])
+    with f3:
+        titulo_grafico("Soluções aplicadas")
+        barras_top(d["SOLUÇÃO DO DEFEITO"], "dash_solucao", PALETA["verde"])
+
+    # =================================================================
+    # 6) CUSTOS (só aparece se a base tiver colunas de custo)
+    # =================================================================
+    if TEM_CUSTO:
+        secao("💰 Custos")
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            titulo_grafico("Custo mensal (materiais + mão de obra externa)")
+            cm = (d.dropna(subset=["MES_REF"]).groupby("MES_REF")[["CUSTO_MAT", "CUSTO_MOE"]]
+                  .sum().reset_index())
+            fig_cm = go.Figure()
+            fig_cm.add_bar(x=cm["MES_REF"], y=cm["CUSTO_MAT"], name="Materiais", marker_color=PALETA["verde"])
+            fig_cm.add_bar(x=cm["MES_REF"], y=cm["CUSTO_MOE"], name="Mão de obra externa", marker_color=PALETA["laranja"])
+            estilizar(fig_cm, 340)
+            fig_cm.update_layout(barmode="stack")
+            fig_cm.update_xaxes(tickformat="%m/%Y")
+            fig_cm.update_yaxes(tickprefix="R$ ", tickformat=",.0f")
+            mostrar(fig_cm, key="dash_custo_mensal")
+        with c2:
+            titulo_grafico("Top 8 categorias por custo")
+            cc = (d.groupby("CATEGORIA_NLP")["CUSTO_TOT"].sum()
+                  .sort_values(ascending=False).head(8).reset_index())
+            cc["Texto"] = cc["CUSTO_TOT"].apply(moeda_curta)
+            fig_cc = px.bar(cc, x="CUSTO_TOT", y="CATEGORIA_NLP", orientation="h", text="Texto")
+            fig_cc.update_traces(marker_color=PALETA["vermelho"], textposition="outside", cliponaxis=False)
+            estilizar(fig_cc, 340, legenda=False)
+            fig_cc.update_yaxes(categoryorder="total ascending", title_text="")
+            fig_cc.update_xaxes(visible=False)
+            mostrar(fig_cc, key="dash_custo_cat")
+
+    # =================================================================
+    # 7) PADRÕES E DESEMPENHO
+    # =================================================================
+    secao("🔬 Padrões e desempenho")
+    h1, h2 = st.columns(2)
+
+    with h1:
+        titulo_grafico("Mapa de calor: categoria × mês", "Últimos 12 meses · top 8 categorias")
+        if d["MES_REF"].notna().any():
+            meses = sorted(d["MES_REF"].dropna().unique())[-12:]
+            top_cats = d["CATEGORIA_NLP"].value_counts().head(8).index
+            sub = d[d["MES_REF"].isin(meses) & d["CATEGORIA_NLP"].isin(top_cats)]
+            ct = pd.crosstab(sub["CATEGORIA_NLP"], sub["MES_REF"]).reindex(columns=meses, fill_value=0)
+            ct = ct.loc[ct.sum(axis=1).sort_values().index]
+            fig_hm = go.Figure(go.Heatmap(
+                z=ct.values, x=[pd.Timestamp(m).strftime("%m/%Y") for m in ct.columns], y=list(ct.index),
+                colorscale=[[0, "#16213A"], [1, "#3B82F6"]], texttemplate="%{z}",
+                textfont=dict(color="#F1F5F9"), xgap=2, ygap=2, showscale=False,
+                hovertemplate="%{y}<br>%{x}: %{z} OS<extra></extra>"))
+            estilizar(fig_hm, 360, legenda=False)
+            fig_hm.update_yaxes(showgrid=False)
+            mostrar(fig_hm, key="dash_heatmap")
+        else:
+            st.info("Dados insuficientes para o mapa de calor.")
+
+    with h2:
+        titulo_grafico("Tempo médio de atendimento por categoria", "Em dias (previsto → finalização)")
+        if d["TEMPO_DIAS"].notna().any():
+            tm = (d.groupby("CATEGORIA_NLP")["TEMPO_DIAS"].mean().dropna()
+                  .sort_values(ascending=False).head(8).reset_index())
+            tm["Texto"] = tm["TEMPO_DIAS"].apply(lambda x: f"{x:.1f} d".replace(".", ","))
+            fig_tm2 = px.bar(tm, x="TEMPO_DIAS", y="CATEGORIA_NLP", orientation="h", text="Texto")
+            fig_tm2.update_traces(marker_color=PALETA["teal"], textposition="outside", cliponaxis=False)
+            estilizar(fig_tm2, 360, legenda=False)
+            fig_tm2.update_yaxes(categoryorder="total ascending", title_text="")
+            fig_tm2.update_xaxes(visible=False)
+            mostrar(fig_tm2, key="dash_tempo_cat")
+        else:
+            st.info("Colunas de datas (execução prevista / finalização) indisponíveis.")
+
+    # =================================================================
+    # 8) DIAGRAMA DE PARETO (abre ao clicar no ranking)
+    # =================================================================
+    item_ativo = st.session_state.get("item_pareto_ativo")
+    if item_ativo and col_dim:
+        secao(f"📊 Diagrama de Pareto de falhas — {abreviar(item_ativo, 80)}")
+        pc1, pc2 = st.columns([1, 3])
+        with pc1:
+            st.button("❌ Fechar Pareto", key="btn_fechar_pareto", on_click=_fechar_pareto_cb)
+        with pc2:
+            eixos = {"Categoria (NLP)": "CATEGORIA_NLP", "Sintoma": "SINTOMA", "Causa do defeito": "CAUSA DO DEFEITO",
+                     "Solução": "SOLUÇÃO DO DEFEITO", "Observação de abertura": coluna_comentario}
+            eixo_nome = st.selectbox("Eixo de falhas do Pareto", list(eixos), key="eixo_pareto")
+        col_falha = eixos[eixo_nome]
+
+        base_p = d[d[col_dim].astype(str) == str(item_ativo)]
+        serie_f = base_p[col_falha].dropna().astype(str).str.replace(r"\s+", " ", regex=True).str.slice(0, 60)
+        if not serie_f.empty:
+            dp = serie_f.value_counts().head(15).reset_index()
+            dp.columns = ["Falha", "Quantidade"]
+            dp["Acum"] = dp["Quantidade"].cumsum() / dp["Quantidade"].sum() * 100
+
+            fig_p = make_subplots(specs=[[{"secondary_y": True}]])
+            fig_p.add_bar(x=dp["Falha"], y=dp["Quantidade"], name="Ocorrências",
+                          marker_color=PALETA["azul"], text=dp["Quantidade"], textposition="outside",
+                          secondary_y=False)
+            fig_p.add_scatter(x=dp["Falha"], y=dp["Acum"], name="Acumulado %", mode="lines+markers",
+                              line=dict(color=PALETA["vermelho"], width=3), secondary_y=True)
+            fig_p.add_hline(y=80, line_dash="dash", line_color="#94A3B8",
+                            annotation_text="80%", secondary_y=True)
+            estilizar(fig_p, 420)
+            fig_p.update_xaxes(tickangle=-35)
+            fig_p.update_yaxes(title_text="Ocorrências", secondary_y=False)
+            fig_p.update_yaxes(range=[0, 105], ticksuffix="%", showgrid=False, secondary_y=True)
+            mostrar(fig_p, key="dash_pareto")
+        else:
+            st.warning(f"Não há dados de '{eixo_nome}' para '{abreviar(item_ativo, 60)}'. Tente outro eixo de falhas.")
+
+    # =================================================================
+    # 9) DETALHAMENTO
+    # =================================================================
+    secao("📋 Detalhamento das OS")
+    with st.expander("Abrir tabela detalhada", expanded=False):
+        visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Pendentes / Abertas", "Canceladas"]
+        if TEM_CUSTO:
+            visoes.append("Custos (comparativo)")
+        visao = st.radio("Visão", visoes, horizontal=True, key="visao_detalhe")
+        base_det = d
+        cols_sel = _colunas_exibicao(d)
+        if visao.startswith("Corretivas"):
+            base_det = d[d[col_tipo_servico].str.contains("CORRETIVA", na=False)]
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "TIPO DE FALHA", "SINTOMA", "CAUSA DO DEFEITO",
+                        "SOLUÇÃO DO DEFEITO", coluna_comentario]
+        elif visao == "Atrasadas":
+            base_det = d[d["ATRASADA"]].sort_values("DIAS_ATRASO", ascending=False)
+            cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "EXEC. PREVISTA", "DIAS_ATRASO",
+                        col_tipo_servico, "PLANO DE MANUTENÇÃO", coluna_comentario]
+        elif visao == "Pendentes / Abertas":
+            base_det = d[d["STATUS_GRUPO"] == "Pendentes / Abertas"].sort_values("ABERTO EM")
+            cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "ABERTO EM", "IDADE_DIAS", "EXEC. PREVISTA",
+                        col_tipo_servico, coluna_comentario]
+        elif visao == "Canceladas":
+            base_det = d[d["STATUS_GRUPO"] == "Canceladas"]
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "CANCELADO EM", col_tipo_servico, "SOLICITANTE", coluna_comentario]
+        elif visao.startswith("Custos"):
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "CUSTO_MAT", "CUSTO_MOE", "CUSTO_TOT"]
+        cols_sel = [c for c in cols_sel if c in base_det.columns]
+        st.caption(f"{len(base_det):,} OS".replace(",", "."))
+        st.dataframe(base_det[cols_sel], use_container_width=True, hide_index=True)
+        st.download_button("⬇️ Baixar OS filtradas (CSV no mesmo formato da base)",
+                           exportar_formato_csv(base_det), file_name="OrdemServico_filtrado.csv",
+                           mime="text/csv", key="dash_download")
+
+elif st.session_state.aba_ativa == "busca":
+    st.subheader("🔍 Pesquisa Textual & Geração de Relatórios por IA")
+
+    termo_pesquisa = st.text_input(
+        "Digite um termo para pesquisar nas observações, planos, sintomas, causas, soluções e unidades "
+        "(ex: ar condicionado, vazamento, bomba, piscina):",
+        key="termo_pesquisa"
+    )
+
+    if termo_pesquisa:
+        termo_busca = _norm(termo_pesquisa)
+
+        df_resultado = df[df["TEXTO_COMPLETO"].str.contains(re.escape(termo_busca), na=False)]
+
+        st.markdown(f"**Registros encontrados:** {len(df_resultado):,} de {len(df):,}".replace(",", "."))
+
+        if len(df_resultado) > 0:
+            st.markdown("---")
+            col_r1, col_r2 = st.columns([2, 1])
+            with col_r1:
+                st.write(f"Gerar relatório executivo automatizado por Inteligência Artificial para os resultados de **'{termo_pesquisa}'**?")
+            with col_r2:
+                if st.button("🤖 Gerar Relatório IA", use_container_width=True):
+                    with st.spinner("Gerando relatório com IA via Groq..."):
+                        relatorio_gerado = gerar_relatorio_ia(termo_pesquisa, df_resultado, groq_api_key_input)
+                        st.session_state.relatorio_gerado = relatorio_gerado
+                        st.session_state.termo_relatorio = termo_pesquisa
+
+            if "relatorio_gerado" in st.session_state:
+                st.markdown("---")
+                st.markdown(f"### 📋 Relatório Executivo da IA para: *{st.session_state.get('termo_relatorio', '')}*")
+                st.markdown(st.session_state.relatorio_gerado)
+
+                serie_tabela = extrair_dados_tabela_markdown(st.session_state.relatorio_gerado)
+                if serie_tabela is not None and not serie_tabela.empty:
+                    st.markdown("#### 📊 Gráfico extraído do Relatório")
+                    fig_rel = px.bar(x=[abreviar(i, 50) for i in serie_tabela.index], y=serie_tabela.values,
+                                     labels={'x': 'Área/Problema', 'y': 'Frequência'})
+                    fig_rel.update_traces(marker_color=PALETA["azul_claro"])
+                    estilizar(fig_rel, 340, legenda=False)
+                    mostrar(fig_rel, key="rel_ia_grafico")
+
+            st.markdown("---")
+            st.markdown("#### 📋 Listagem das OS Encontradas")
+            cols_exibir = [c for c in ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "TIPO DE MANUTENÇÃO", "PLANO DE MANUTENÇÃO",
+                                       "CATEGORIA_NLP", coluna_comentario] if c in df_resultado.columns]
+            st.dataframe(df_resultado[cols_exibir], use_container_width=True, hide_index=True)
+            st.download_button("⬇️ Baixar resultado (CSV no mesmo formato da base)",
+                               exportar_formato_csv(df_resultado), file_name="OrdemServico_pesquisa.csv",
+                               mime="text/csv", key="busca_download")
+        else:
+            st.warning("Nenhuma Ordem de Serviço encontrada com o termo informado.")
+
+elif st.session_state.aba_ativa == "nlp":
+    st.subheader("🔍 Detalhamento por Categoria e Itens relacionados")
+
+    df_n = df_filtrado_dashboard
+    categorias_disponiveis = ["-- Selecione uma categoria --", "Todas"] + sorted(df_n["CATEGORIA_NLP"].dropna().unique())
+
+    cat_selecionada = st.selectbox(
+        "Selecione uma Categoria para abrir e ver os itens:",
+        options=categorias_disponiveis,
+        index=0
+    )
+
+    if cat_selecionada and cat_selecionada != "-- Selecione uma categoria --":
+        if cat_selecionada == "Todas":
+            df_cat = df_n.copy()
+            st.write(f"Exibindo registros de **Todas** as categorias (filtradas): **{len(df_cat):,}**".replace(",", "."))
+        else:
+            df_cat = df_n[df_n["CATEGORIA_NLP"] == cat_selecionada]
+            st.write(f"Total de registros na categoria **{cat_selecionada}**: **{len(df_cat):,}**".replace(",", "."))
+
+        dims_nlp = {"Plano de manutenção": "PLANO DE MANUTENÇÃO", "Sintoma": "SINTOMA",
+                    "Causa do defeito": "CAUSA DO DEFEITO", "Solução": "SOLUÇÃO DO DEFEITO",
+                    "Tipo de falha": "TIPO DE FALHA", "Solicitante": "SOLICITANTE", "Tipo de manutenção": col_tipo_servico}
+        if unidade_escolhida == VISAO_GERAL:
+            dims_nlp = {"Unidade": "UNIDADE", **dims_nlp}
+        dims_nlp = {k_: v for k_, v in dims_nlp.items() if df_cat[v].notna().any()}
+
+        if dims_nlp:
+            dim_n_nome = st.selectbox("Detalhar por:", list(dims_nlp), key=f"dim_nlp_{cat_selecionada}")
+            col_item = dims_nlp[dim_n_nome]
+            st.markdown(f"##### ⚙️ Itens relacionados (Coluna: `{col_item}`)")
+
+            df_ranking = df_cat[col_item].dropna().astype(str).value_counts().reset_index()
+            df_ranking.columns = [dim_n_nome, "Quantidade"]
+
+            evento_tabela = st.dataframe(
+                df_ranking,
+                use_container_width=True,
+                hide_index=True,
+                selection_mode="single-row",
+                on_select="rerun",
+                key=f"tabela_ranking_{cat_selecionada}_{col_item}"
+            )
+
+            linhas_selecionadas = evento_tabela.get("selection", {}).get("rows", [])
+
+            item_via_tabela = None
+            if linhas_selecionadas:
+                item_via_tabela = str(df_ranking.iloc[linhas_selecionadas[0]][dim_n_nome])
+
+            st.markdown("---")
+            st.markdown("#### 📋 Ordens de Serviço Específicas")
+
+            lista_itens = [f"-- Selecione ({dim_n_nome}) --"] + sorted(df_cat[col_item].dropna().astype(str).unique())
+
+            index_inicial = 0
+            if item_via_tabela and item_via_tabela in lista_itens:
+                index_inicial = lista_itens.index(item_via_tabela)
+
+            item_selecionado = st.selectbox(
+                f"Selecione um item ({dim_n_nome}) para ver as Ordens de Serviço detalhadas:",
+                lista_itens,
+                index=index_inicial,
+                key=f"select_item_{cat_selecionada}_{col_item}"
+            )
+
+            item_ativo_nlp = item_via_tabela if item_via_tabela else item_selecionado
+
+            if item_ativo_nlp and not item_ativo_nlp.startswith("-- Selecione"):
+                df_os_item = df_cat[df_cat[col_item].astype(str) == item_ativo_nlp]
+                st.info(f"Exibindo **{len(df_os_item)}** Ordem(ns) de Serviço para: **{item_ativo_nlp}**")
+
+                candidatos_cols = ["CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA", "FINALIZAÇÃO", "STATUS",
+                                   col_tipo_servico, "PRIORIDADE", col_item, coluna_comentario]
+                cols_mostrar = list(dict.fromkeys(c for c in candidatos_cols if c in df_os_item.columns))
+                st.dataframe(df_os_item[cols_mostrar], use_container_width=True, hide_index=True)
+            else:
+                st.info("👈 Clique em uma linha na tabela acima ou selecione um item no menu para carregar as Ordens de Serviço específicas.")
+        else:
+            st.info("Nenhuma informação adicional (plano, sintoma, causa...) registrada para esta categoria.")
+
+elif st.session_state.aba_ativa == "chat":
+    st.subheader("💬 Chat Inteligente sobre a Base de Dados")
+    st.write("Pergunte em linguagem natural: contagens, rankings, evolução mensal, OS atrasadas, "
+             "problemas recorrentes, OS específicas, comparações entre unidades, etc.")
+
+    col_c1, col_c2 = st.columns([3, 1])
+    with col_c1:
+        usar_filtros = st.checkbox("Usar os filtros do dashboard (status, tipo, prioridade, período)", value=False)
+    with col_c2:
+        if st.button("🧹 Limpar conversa", use_container_width=True):
+            st.session_state.mensagens_chat = []
+            st.rerun()
+
+    base_chat = df_filtrado_dashboard if usar_filtros else df
+    st.caption(f"Base consultada: **{len(base_chat):,}** registros · {unidade_escolhida}".replace(",", "."))
+
+    # ---- Campo de pergunta (sempre visível) ----
+    with st.form("form_chat", clear_on_submit=True):
+        pergunta = st.text_input(
+            "✍️ Digite sua pergunta",
+            placeholder="Ex: Quantas OS pendentes temos por unidade?"
+        )
+        enviado = st.form_submit_button("Enviar pergunta", use_container_width=True, type="primary")
+
+    if enviado and pergunta.strip():
+        historico_anterior = list(st.session_state.mensagens_chat)
+        st.session_state.mensagens_chat.append({"role": "user", "content": pergunta.strip()})
+        with st.spinner("Pesquisando na base e analisando..."):
+            resposta, evidencia, resumo_busca = responder_pergunta_livre_com_todo_arquivo(
+                pergunta.strip(), base_chat, groq_api_key_input,
+                historico=historico_anterior, termo_busca=None
+            )
+        st.session_state.mensagens_chat.append(
+            {"role": "assistant", "content": resposta, "evidencia": evidencia, "busca": resumo_busca}
+        )
+
+    # ---- Histórico da conversa ----
+    st.markdown("---")
+    if not st.session_state.mensagens_chat:
+        st.info("Faça sua primeira pergunta acima 👆")
+    for msg in st.session_state.mensagens_chat:
+        with st.chat_message(msg["role"]):
+            if msg.get("busca"):
+                st.caption(f"🔎 Pesquisa aplicada: {msg['busca']}")
+            st.markdown(msg["content"])
+            ev = msg.get("evidencia")
+            if ev is not None and len(ev) > 0:
+                with st.expander(f"📋 Ver as OS usadas nesta resposta ({len(ev)} exibidas)"):
+                    st.dataframe(ev, use_container_width=True, hide_index=True)
