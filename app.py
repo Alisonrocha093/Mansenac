@@ -205,18 +205,21 @@ st.markdown("""
     }
 
     /* ---------- Barra lateral compacta ---------- */
-    [data-testid="stSidebar"] > div:first-child {
-        height: 100vh; padding-top: 0.5rem; padding-bottom: 0.5rem;
-        display: flex; flex-direction: column; justify-content: flex-start;
-    }
+    [data-testid="stSidebar"] > div:first-child { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    /* nada na barra lateral pode "encolher" e sobrepor o item seguinte; se faltar altura, a barra rola */
+    [data-testid="stSidebar"] [data-testid="stSidebarContent"],
+    [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { overflow-y: auto; }
+    [data-testid="stSidebar"] [data-testid="stVerticalBlock"] > *,
+    [data-testid="stSidebar"] [data-testid="stElementContainer"],
+    [data-testid="stSidebar"] [data-testid="stHeading"] { flex-shrink: 0 !important; }
     [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.2rem !important; }
     [data-testid="stSidebar"] hr { margin-top: 0.4rem !important; margin-bottom: 0.4rem !important; }
 
     /* ---------- Sidebar enxuta ---------- */
     [data-testid="stSidebar"] h1 { font-size: 1.25rem !important; margin: 0 0 .3rem !important; padding: 0 !important; }
     [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {
-        font-size: .95rem !important; font-weight: 700 !important; margin: .2rem 0 .1rem !important; padding: 0 !important;
-        letter-spacing: .02em; color: #F1F5F9;
+        font-size: .95rem !important; font-weight: 700 !important; line-height: 1.5 !important;
+        margin: 0 !important; padding: .55rem 0 .25rem !important; letter-spacing: .02em; color: #F1F5F9;
     }
     [data-testid="stSidebar"] label p { font-size: .8rem !important; color: var(--muted) !important; }
     [data-testid="stSidebar"] .stButton > button { padding: .25rem .6rem; border-radius: 8px; font-size: .85rem; min-height: 0; }
