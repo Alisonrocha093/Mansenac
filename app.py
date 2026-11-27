@@ -212,6 +212,17 @@ st.markdown("""
     [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.2rem !important; }
     [data-testid="stSidebar"] hr { margin-top: 0.4rem !important; margin-bottom: 0.4rem !important; }
 
+    /* ---------- Sidebar enxuta ---------- */
+    [data-testid="stSidebar"] h1 { font-size: 1.25rem !important; margin: 0 0 .3rem !important; padding: 0 !important; }
+    [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {
+        font-size: .95rem !important; font-weight: 700 !important; margin: .2rem 0 .1rem !important; padding: 0 !important;
+        letter-spacing: .02em; color: #F1F5F9;
+    }
+    [data-testid="stSidebar"] label p { font-size: .8rem !important; color: var(--muted) !important; }
+    [data-testid="stSidebar"] .stButton > button { padding: .25rem .6rem; border-radius: 8px; font-size: .85rem; min-height: 0; }
+    [data-testid="stSidebar"] [data-testid="stExpander"] { border-radius: 8px; }
+    [data-testid="stSidebar"] hr { opacity: .35; }
+
     footer { visibility: hidden; }
 
     /* ---------- Responsivo ---------- */
@@ -2652,9 +2663,9 @@ def renderizar_painel_unidades(base_perm, unidades):
 # ==========================================
 st.sidebar.title("⚙️ Configurações")
 
-st.sidebar.markdown(f"👤 Logado como: **{st.session_state.get('usuario_atual', 'Usuário')}**")
-
-if st.sidebar.button("🚪 Sair", use_container_width=True, type="secondary"):
+_c_user, _c_sair = st.sidebar.columns([3, 2], vertical_alignment="center")
+_c_user.markdown(f"👤 **{st.session_state.get('usuario_atual', 'Usuário')}**")
+if _c_sair.button("🚪 Sair", use_container_width=True, type="secondary"):
     st.session_state.autenticado = False
     st.session_state.usuario_atual = ""
     st.session_state.precisa_trocar_senha = False
@@ -2721,16 +2732,16 @@ usuario_logado = st.session_state.get("usuario_atual", "")
 acesso_total = "*" in _acesso_bruto(usuario_logado)
 
 # ---------- Bases de dados (OrdemServico.csv + MaoDeObra.csv) ----------
-st.sidebar.markdown("---")
-st.sidebar.subheader("🗂️ Bases de dados")
-# Envio manual de arquivo só para quem tem acesso a todas as unidades
-if acesso_total:
-    arq_os_up = st.sidebar.file_uploader("Enviar OrdemServico.csv manualmente", type=["csv", "xls", "xlsx"], key="up_os")
-    arq_mo_up = st.sidebar.file_uploader("Enviar MaoDeObra.csv manualmente", type=["csv", "xls", "xlsx"], key="up_mo")
-    arq_ss_up = st.sidebar.file_uploader("Enviar SolicitacaoServico.csv manualmente", type=["csv", "xls", "xlsx"], key="up_ss")
+# Envio manual de arquivo fica ESCONDIDO. Para reativar (só para quem tem acesso a todas as unidades): True
+MOSTRAR_UPLOAD = False
+if acesso_total and MOSTRAR_UPLOAD:
+    with st.sidebar.expander("🗂️ Enviar bases manualmente"):
+        arq_os_up = st.file_uploader("OrdemServico.csv", type=["csv", "xls", "xlsx"], key="up_os")
+        arq_mo_up = st.file_uploader("MaoDeObra.csv", type=["csv", "xls", "xlsx"], key="up_mo")
+        arq_ss_up = st.file_uploader("SolicitacaoServico.csv", type=["csv", "xls", "xlsx"], key="up_ss")
 else:
     arq_os_up = arq_mo_up = arq_ss_up = None
-if st.sidebar.button("🔄 Recarregar dados", use_container_width=True, key="side_recarregar"):
+if st.sidebar.button("🔄 Recarregar dados", use_container_width=True, key="side_recarregar", type="secondary"):
     carregar_base.clear()
     preparar_base.clear()
     st.rerun()
@@ -2811,46 +2822,6 @@ base_perm = base_total[base_total["UNIDADE"].isin(unidades_ok)]
 ap_perm = ap_total[ap_total["UNIDADE"].isin(unidades_ok)] if TEM_MO else None
 # Solicitações só das unidades liberadas (solicitações sem OS correspondente nunca entram nos painéis)
 ss_perm = ss_total[ss_total["UNIDADE"].isin(unidades_ok)] if TEM_SS else None
-st.sidebar.caption(f"Fonte: {origem_base} · {len(base_total):,} OS na base".replace(",", "."))
-if TEM_MO:
-    st.sidebar.caption(f"Mão de obra: {origem_mo} · {len(ap_perm):,} apontamentos nas unidades liberadas".replace(",", "."))
-if TEM_SS:
-    st.sidebar.caption(f"Solicitações: {origem_ss} · {len(ss_perm):,} vinculadas às OS das unidades liberadas".replace(",", "."))
-
-if acesso_total and (TEM_MO or TEM_SS):
-    with st.sidebar.expander("🔗 Integração das bases"):
-        if TEM_MO:
-            _q = qualidade_integracao(len(df_bruto_mo), ap_total, base_total)
-            st.markdown(
-                f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}\n"
-                f"- **Mão de obra:** {_fmt_int(_q['linhas_mo'])} linhas · lida em {quando_mo:%d/%m %H:%M}\n"
-                f"- **Ligação** (idOrdemServico): {_fmt_int(_q['os_com_mo'])} de {_fmt_int(_q['os_total'])} OS têm apontamento; "
-                f"{_fmt_int(_q['conc_sem_mo'])} de {_fmt_int(_q['conc'])} concluídas estão sem mão de obra")
-            if _q["orfaos"]:
-                st.warning(f"{_fmt_int(_q['orfaos'])} apontamentos ({_fmt_int(_q['os_orfas'])} OS) não têm OS na base de OS "
-                           "e ficam fora dos painéis. Confira se as duas exportações são da mesma data.")
-            if _q["anomalos"]:
-                st.warning(f"{_fmt_int(_q['anomalos'])} apontamentos acima de {LIMITE_MIN_APONTAMENTO // 60} h seguidas "
-                           f"(≈ {_fmt_horas(_q['h_desc'])}) foram desconsiderados do total de horas.")
-            if _q["andamento"]:
-                st.caption(f"{_fmt_int(_q['andamento'])} apontamentos sem término (em andamento) contam 0 h.")
-            if _q["descartados"]:
-                st.caption(f"{_fmt_int(_q['descartados'])} linhas descartadas (duplicadas ou sem id da OS).")
-        else:
-            st.markdown(f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}")
-        if TEM_SS:
-            _qs = qualidade_integracao_ss(len(df_bruto_ss), ss_total, base_total)
-            st.markdown(
-                f"- **Solicitações:** {_fmt_int(_qs['linhas_ss'])} linhas · lida em {quando_ss:%d/%m %H:%M}\n"
-                f"- **Ligação** (idOrdemServico): {_fmt_int(_qs['vinculadas'])} solicitações vinculadas a "
-                f"{_fmt_int(_qs['os_com_ss'])} de {_fmt_int(_qs['os_total'])} OS")
-            if _qs["orfaos"]:
-                st.warning(f"{_fmt_int(_qs['orfaos'])} solicitações apontam para uma OS que não está na base de OS "
-                           "e ficam fora dos painéis. Confira se as exportações são da mesma data.")
-            if _qs["sem_os"]:
-                st.caption(f"{_fmt_int(_qs['sem_os'])} solicitações ainda não geraram OS (rejeitadas, pendentes ou canceladas).")
-            if _qs["descartados"]:
-                st.caption(f"{_fmt_int(_qs['descartados'])} linhas descartadas (solicitação duplicada).")
 
 # ==========================================
 # CORPO PRINCIPAL DO APLICATIVO
@@ -3240,8 +3211,7 @@ if st.session_state.aba_ativa == "dash":
 
     with p1:
         if dimensoes:
-            dim_nome = st.selectbox("Agrupar o ranking por", list(dimensoes), key=f"dim_top10_{unidade_escolhida}",
-                                    on_change=_trocar_eixo_cb)
+            dim_nome = next(iter(dimensoes))   # eixo fixo (sem caixa de seleção)
             col_dim = dimensoes[dim_nome]
             titulo_grafico(f"Top 10 — {dim_nome}", "Clique numa barra para abrir o Diagrama de Pareto")
             df_top = d[col_dim].dropna().astype(str).value_counts().head(10).reset_index()
