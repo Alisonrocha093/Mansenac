@@ -3,7 +3,11 @@ Gerenciador de OS & Relatórios IA  —  duas bases correlacionadas (OrdemServic
 
 • OrdemServico.csv  : 1 linha por OS (dashboard, painel das unidades, NLP, pesquisa, relatórios de IA e chat).
 • MaoDeObra.csv     : 1 linha por apontamento de manutentor em uma OS (horas trabalhadas).
-• As duas bases são ligadas por   MaoDeObra[Column1.idOrdemServico] = OrdemServico[Column1.idOrdemServico].
+• SolicitacaoServico.csv : 1 linha por solicitação (SS) aberta pelo usuário; cada SS pode originar uma OS.
+  Ligada às OS por  SolicitacaoServico[Column1.idOrdemservico] = OrdemServico[Column1.idOrdemServico]
+  (cria as colunas SS_* na OS: solicitante, local, data da solicitação, status da SS, prazos solicitação→OS→finalização).
+  A base de solicitações é opcional (sem ela o app abre normalmente).
+• As bases de OS e mão de obra são ligadas por   MaoDeObra[Column1.idOrdemServico] = OrdemServico[Column1.idOrdemServico].
   Os apontamentos são AGREGADOS por OS antes da junção (1 OS continua sendo 1 linha → contagens e KPIs não inflam).
 • As unidades do Senac vêm da coluna  OrdemServico[Column1.unidade]  (a mão de obra herda a unidade da OS).
 • Fontes de dados (a ordem vale para CADA arquivo):
@@ -16,6 +20,7 @@ Segredos (.streamlit/secrets.toml):
     GROQ_API_KEY = "..."
     BASE_OS_URL  = "https://.../OrdemServico.csv"     # link "Compartilhar" do OneDrive/SharePoint
     BASE_MO_URL  = "https://.../MaoDeObra.csv"        # idem (opcional)
+    BASE_SS_URL  = "https://.../SolicitacaoServico.csv"  # idem (opcional)
     [ONEDRIVE_GRAPH]   tenant_id / client_id / client_secret   # opcional: só para links restritos à organização
     [SENHA_APP]    usuario = "senha inicial"
     [PERMISSOES]   usuario = ["*"]  ou  ["HOTEL", "CEP ZONA NORTE"]   # nomes iguais aos da coluna unidade
@@ -417,6 +422,7 @@ if not verificar_autenticacao():
 # ==========================================
 ARQUIVO_PADRAO = "OrdemServico.csv"
 ARQUIVO_PADRAO_MO = "MaoDeObra.csv"
+ARQUIVO_PADRAO_SS = "SolicitacaoServico.csv"
 CACHE_TTL = 1800
 
 # --- 2ª base: MaoDeObra.csv (1 linha = 1 apontamento de um manutentor em uma OS) ---
@@ -430,6 +436,29 @@ COLUNAS_CSV_MO = {
 }
 PREFIXO_CSV_MO = "MaoDeObra[Column1."
 COLUNAS_OBRIGATORIAS_MO = ["ID", "MANUTENTOR"]
+
+# --- 3ª base: SolicitacaoServico.csv (1 linha = 1 solicitação de serviço; pode originar 1 OS) ---
+COLUNAS_CSV_SS = {
+    "ID_SS": "id",
+    "CODIGO_SS": "codigo",
+    "SINTOMA_SS": "sintoma",
+    "PRIORIDADE_SS": "prioridade",
+    "STATUS_SS": "status",
+    "OBSERVACAO_SS": "observacao",
+    "TIPO_MANUT_SS": "tipoManutencao",
+    "LOCAL_SS": "maquina",
+    "SOLICITANTE_SS": "solicitante",
+    "ID": "idOrdemservico",      # chave de ligação com OrdemServico[Column1.idOrdemServico]
+    "TIPO_FALHA_SS": "tipoFalha",
+    "DATA_SS": "dataCadastro",
+}
+PREFIXO_CSV_SS = "SolicitacaoServico[Column1."
+COLUNAS_OBRIGATORIAS_SS = ["ID"]
+# colunas que a integração cria em cada OS (SS_QTD = 0 quando a OS não nasceu de uma solicitação)
+COLUNAS_SS_NA_OS = ["SS_QTD", "SS_CODIGO", "SS_STATUS", "SS_DATA", "SS_SOLICITANTE", "SS_LOCAL", "SS_SINTOMA",
+                    "SS_PRIORIDADE", "SS_TIPO_MANUTENCAO", "SS_TIPO_FALHA", "SS_OBSERVACAO",
+                    "SS_DIAS_ATE_ABERTURA", "SS_DIAS_ATE_FINALIZACAO"]
+COLUNAS_TEXTO_SS = ["SS_OBSERVACAO", "SS_LOCAL", "SS_SOLICITANTE"]   # entram na pesquisa textual e no chat
 # Apontamento acima deste limite (em minutos) é tratado como esquecido aberto / erro de lançamento
 # e NÃO entra no total de horas (na base atual: 35 apontamentos inflavam o total em ~60%).
 LIMITE_MIN_APONTAMENTO = 720   # 12 horas seguidas
@@ -815,6 +844,95 @@ def integrar_mao_de_obra(os_df: pd.DataFrame, ap: pd.DataFrame):
     return d, e
 
 
+def padronizar_solicitacao(df_bruto: pd.DataFrame) -> pd.DataFrame:
+    """SolicitacaoServico[Column1.xxx] -> colunas internas. 1 linha = 1 solicitação de serviço."""
+    d = df_bruto.copy()
+    mapa = {_chave(v): k for k, v in COLUNAS_CSV_SS.items()}
+    d = d.rename(columns={c: mapa.get(_chave(_nome_coluna_csv(c)), _nome_coluna_csv(c).upper()) for c in d.columns})
+
+    faltando = [c for c in COLUNAS_OBRIGATORIAS_SS if c not in d.columns]
+    if faltando:
+        esperado = ", ".join(f"{PREFIXO_CSV_SS}{COLUNAS_CSV_SS[c]}]" for c in faltando)
+        raise ValueError(f"colunas obrigatórias ausentes na base de solicitações: {esperado}. "
+                         f"Colunas encontradas: {list(df_bruto.columns)}")
+    for c in COLUNAS_CSV_SS:
+        if c not in d.columns:
+            d[c] = np.nan
+
+    for c in ["OBSERVACAO_SS", "LOCAL_SS", "SOLICITANTE_SS"]:
+        d[c] = _limpar_texto(d[c])
+    for c in ["STATUS_SS", "PRIORIDADE_SS", "TIPO_MANUT_SS", "SINTOMA_SS", "TIPO_FALHA_SS"]:
+        d[c] = _limpar_texto(d[c]).str.upper()
+    d["DATA_SS"] = _parse_data(d["DATA_SS"])
+    for c in ["ID", "ID_SS", "CODIGO_SS"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce").astype("Int64")
+
+    # duplicados exatos (mesmo id de solicitação)
+    tem_id = d["ID_SS"].notna()
+    d = pd.concat([d[tem_id].drop_duplicates(subset=["ID_SS"], keep="first"), d[~tem_id]]).sort_index()
+    return d[list(COLUNAS_CSV_SS)].reset_index(drop=True)
+
+
+def _colunas_ss_vazias(d: pd.DataFrame) -> pd.DataFrame:
+    """OS sem base de solicitações: cria as colunas SS_* vazias (o resto do app não precisa tratar a ausência)."""
+    d["SS_QTD"] = 0
+    for c in ["SS_CODIGO", "SS_STATUS", "SS_SOLICITANTE", "SS_LOCAL", "SS_SINTOMA", "SS_PRIORIDADE",
+              "SS_TIPO_MANUTENCAO", "SS_TIPO_FALHA", "SS_OBSERVACAO"]:
+        d[c] = None
+    d["SS_DATA"] = pd.NaT
+    d["SS_DIAS_ATE_ABERTURA"] = np.nan
+    d["SS_DIAS_ATE_FINALIZACAO"] = np.nan
+    return d
+
+
+def integrar_solicitacoes(os_df: pd.DataFrame, ss: pd.DataFrame):
+    """Liga as solicitações às OS pela chave ID (= idOrdemServico). Retorna (os_df, ss_enriquecidas).
+    • os_df : as OS + colunas SS_* (solicitações AGREGADAS por OS → continua 1 linha por OS, nada se duplica)
+    • ss_enr: cada solicitação + atributos da OS (unidade, status, categoria...) → análises a partir da solicitação"""
+    vinc = ss.dropna(subset=["ID"]).sort_values(["ID", "DATA_SS"])
+    g = vinc.groupby("ID")
+    agg = pd.DataFrame({
+        "SS_QTD": g.size(),
+        "SS_CODIGO": g["CODIGO_SS"].agg(lambda s: "; ".join(s.dropna().astype(str).unique()) or None),
+        "SS_STATUS": g["STATUS_SS"].last(),
+        "SS_DATA": g["DATA_SS"].min(),
+        "SS_SOLICITANTE": g["SOLICITANTE_SS"].first(),
+        "SS_LOCAL": g["LOCAL_SS"].first(),
+        "SS_SINTOMA": g["SINTOMA_SS"].first(),
+        "SS_PRIORIDADE": g["PRIORIDADE_SS"].first(),
+        "SS_TIPO_MANUTENCAO": g["TIPO_MANUT_SS"].first(),
+        "SS_TIPO_FALHA": g["TIPO_FALHA_SS"].first(),
+        "SS_OBSERVACAO": g["OBSERVACAO_SS"].first(),
+    }).reset_index()
+
+    d = os_df.merge(agg, on="ID", how="left")
+    d["SS_QTD"] = d["SS_QTD"].fillna(0).astype(int)
+    # prazos a partir da solicitação (só valores >= 0)
+    ate_ab = (d["ABERTO EM"] - d["SS_DATA"]).dt.total_seconds() / 86400
+    d["SS_DIAS_ATE_ABERTURA"] = ate_ab.where(ate_ab >= 0)
+    ate_fim = (d["FINALIZAÇÃO"] - d["SS_DATA"]).dt.total_seconds() / 86400
+    d["SS_DIAS_ATE_FINALIZACAO"] = ate_fim.where(ate_fim >= 0)
+
+    os_unico = os_df.drop_duplicates("ID")[[c for c in COLS_OS_NO_APONT if c in os_df.columns]]
+    e = ss.merge(os_unico, on="ID", how="left", indicator=True)
+    e["VINCULADA"] = (e["_merge"] == "both") & e["ID"].notna()
+    e = e.drop(columns="_merge")
+    e["UNIDADE"] = e["UNIDADE"].where(e["VINCULADA"]).fillna("SEM OS VINCULADA")
+    return d, e
+
+
+def qualidade_integracao_ss(n_linhas_ss, ss, os_df):
+    """Diagnóstico da ligação SS ↔ OS (mostrado só a quem tem acesso total)."""
+    sem_id = int(ss["ID"].isna().sum())
+    orf = ss[~ss["VINCULADA"] & ss["ID"].notna()]
+    return {
+        "linhas_ss": int(n_linhas_ss), "solicitacoes": len(ss), "descartados": int(n_linhas_ss - len(ss)),
+        "sem_os": sem_id, "orfaos": len(orf),
+        "os_com_ss": int((os_df["SS_QTD"] > 0).sum()), "os_total": len(os_df),
+        "vinculadas": int(ss["VINCULADA"].sum()),
+    }
+
+
 def qualidade_integracao(n_linhas_mo, ap, os_df):
     """Diagnóstico da ligação entre as duas bases (mostrado só a quem tem acesso total)."""
     orf = ap[~ap["VINCULADA"]]
@@ -1001,8 +1119,9 @@ def classificar_texto_nlp(df: pd.DataFrame, coluna_texto: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Preparando as bases (datas, status, classificação NLP e mão de obra)...")
-def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None):
-    """Padroniza o CSV e cria TODAS as colunas auxiliares usadas por dashboard, painel, pesquisa e chat."""
+def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None):
+    """Padroniza o CSV e cria TODAS as colunas auxiliares usadas por dashboard, painel, pesquisa e chat.
+    Retorna (OS, apontamentos_MO, solicitacoes_SS, erro_ss). MO e SS são opcionais; erro na SS não derruba o app."""
     d = padronizar_base(df_bruto)
     hoje = pd.Timestamp.today().normalize()
 
@@ -1044,12 +1163,22 @@ def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None):
         d["MO_PRIMEIRO_INICIO"] = pd.NaT
         d["MO_ULTIMO_TERMINO"] = pd.NaT
 
+    # Solicitações de serviço: liga a 3ª base (SolicitacaoServico.csv) pela chave ID (= idOrdemServico)
+    ss, erro_ss = None, None
+    if df_bruto_ss is not None and len(df_bruto_ss):
+        try:
+            d, ss = integrar_solicitacoes(d, padronizar_solicitacao(df_bruto_ss))
+        except Exception as e:
+            ss, erro_ss = None, str(e)
+    if ss is None:
+        d = _colunas_ss_vazias(d)
+
     # Texto completo (sem acentos, minúsculo) para pesquisa e chat (inclui os manutentores)
     texto = pd.Series("", index=d.index)
-    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"]:
+    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"] + COLUNAS_TEXTO_SS:
         texto = texto + " " + d[c].fillna("").astype(str)
     d["TEXTO_COMPLETO"] = texto.map(_norm)
-    return d, ap
+    return d, ap, ss, erro_ss
 
 
 def exportar_formato_csv(d: pd.DataFrame) -> bytes:
@@ -1267,6 +1396,20 @@ def montar_estatisticas_globais(d: pd.DataFrame, ap=None) -> str:
             partes.append("Horas por manutentor (exato, por apontamento): "
                           + str({k: f"{v['horas']:.1f} h em {v['n_os']} OS" for k, v in top.iterrows()}))
 
+    if "SS_QTD" in d.columns and (d["SS_QTD"] > 0).any():
+        com = d["SS_QTD"] > 0
+        partes.append(f"OS originadas de solicitação de serviço (SS): {int(com.sum())} de {len(d)} "
+                      f"({com.mean() * 100:.1f}%); as demais (planos, checklists, roteiros) não têm SS")
+        for rotulo, col in [("Solicitantes das SS (nº de OS)", "SS_SOLICITANTE"), ("Status das SS (nº de OS)", "SS_STATUS"),
+                            ("Locais mais citados nas SS (nº de OS)", "SS_LOCAL")]:
+            r = d.loc[com, col].value_counts().head(10).to_dict()
+            if r:
+                partes.append(f"{rotulo}: {r}")
+        if d["SS_DIAS_ATE_ABERTURA"].notna().any():
+            partes.append(f"Tempo médio solicitação→abertura da OS: {d['SS_DIAS_ATE_ABERTURA'].mean():.1f} dias")
+        if d["SS_DIAS_ATE_FINALIZACAO"].notna().any():
+            partes.append(f"Tempo médio solicitação→finalização da OS: {d['SS_DIAS_ATE_FINALIZACAO'].mean():.1f} dias")
+
     return "\n".join(partes)
 
 
@@ -1384,6 +1527,15 @@ def _colunas_exibicao(d: pd.DataFrame) -> list:
     return [c for c in base if c in d.columns]
 
 
+def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
+    """Colunas mostradas à IA do chat: as da tabela do painel + os dados cruzados da solicitação (SS_*)."""
+    cols = _colunas_exibicao(d)
+    if "SS_QTD" in d.columns and (d["SS_QTD"] > 0).any():
+        cols += [c for c in ["SS_CODIGO", "SS_STATUS", "SS_DATA", "SS_SOLICITANTE", "SS_LOCAL",
+                             "SS_DIAS_ATE_ABERTURA", "SS_DIAS_ATE_FINALIZACAO"] if c in d.columns]
+    return cols
+
+
 def registros_para_texto(d: pd.DataFrame, limite_txt: int = 400) -> str:
     """Formata cada OS como uma linha 'campo: valor | campo: valor' (datas em dd/mm/aaaa)."""
     linhas = []
@@ -1455,6 +1607,14 @@ def perfil_conjunto(d: pd.DataFrame) -> str:
         mn = d["MO_MANUTENTORES"].dropna().str.split("; ").explode().value_counts().head(8).to_dict()
         if mn:
             p.append(f"Manutentores que mais atuaram (nº de OS): {mn}")
+    if "SS_QTD" in d.columns and (d["SS_QTD"] > 0).any():
+        com = d["SS_QTD"] > 0
+        p.append(f"OS originadas de solicitação (SS): {int(com.sum())} de {len(d)}")
+        sol = d.loc[com, "SS_SOLICITANTE"].value_counts().head(8).to_dict()
+        if sol:
+            p.append(f"Solicitantes que mais abriram SS (nº de OS): {sol}")
+        if d["SS_DIAS_ATE_FINALIZACAO"].notna().any():
+            p.append(f"Tempo médio solicitação→finalização: {d['SS_DIAS_ATE_FINALIZACAO'].mean():.1f} dias")
     return "\n".join(p)
 
 
@@ -1524,7 +1684,7 @@ def executar_plano(d: pd.DataFrame, plano: dict):
         if col_ord:
             d = d.sort_values(col_ord, ascending=ascendente, na_position="last")
             desc.append(f"ordenado por {col_ord} ({'crescente' if ascendente else 'decrescente'})")
-        tabela = d[_colunas_exibicao(d)].head(max(limite, 8))
+        tabela = d[_colunas_exibicao_chat(d)].head(max(limite, 8))
         return d, tabela, desc, modo, aviso
 
     # ---- 3b) Modo AGREGAR ----
@@ -1624,7 +1784,7 @@ OS encontradas: {len(d_filtrado)}
 - Mencione brevemente quantas OS foram encontradas no total."""
     else:
         amostra = buscar_linhas_relevantes(d_filtrado, pergunta_usuario, k=15)
-        amostra_txt = (registros_para_texto(amostra[_colunas_exibicao(amostra)], limite_txt=250)
+        amostra_txt = (registros_para_texto(amostra[_colunas_exibicao_chat(amostra)], limite_txt=250)
                        if len(amostra) else "(nenhuma OS correspondente)")
         bloco_dados = f"""=== RESULTADO EXATO DA CONSULTA (calculado com pandas; fonte mais confiável para números) ===
 {tabela.to_string(index=False)}
@@ -1656,7 +1816,7 @@ REGRAS:
 
 PERGUNTA: {pergunta_usuario}"""
 
-    evidencia = (d_filtrado[_colunas_exibicao(d_filtrado)].head(500)
+    evidencia = (d_filtrado[_colunas_exibicao_chat(d_filtrado)].head(500)
                  if (busca_aplicada or modo == "listar") else tabela)
     resumo = f"{filtros_txt} → {len(d_filtrado)} OS" if desc_filtros else f"{len(d_filtrado)} OS"
 
@@ -2467,8 +2627,9 @@ st.sidebar.subheader("🗂️ Bases de dados")
 if acesso_total:
     arq_os_up = st.sidebar.file_uploader("Enviar OrdemServico.csv manualmente", type=["csv", "xls", "xlsx"], key="up_os")
     arq_mo_up = st.sidebar.file_uploader("Enviar MaoDeObra.csv manualmente", type=["csv", "xls", "xlsx"], key="up_mo")
+    arq_ss_up = st.sidebar.file_uploader("Enviar SolicitacaoServico.csv manualmente", type=["csv", "xls", "xlsx"], key="up_ss")
 else:
-    arq_os_up = arq_mo_up = None
+    arq_os_up = arq_mo_up = arq_ss_up = None
 if st.sidebar.button("🔄 Recarregar dados", use_container_width=True, key="side_recarregar"):
     carregar_base.clear()
     preparar_base.clear()
@@ -2494,15 +2655,18 @@ def _carregar(rotulo, arquivo_padrao, upload, url):
 
 df_bruto, origem_base, erro_base, quando_os = _carregar("OS", ARQUIVO_PADRAO, arq_os_up, _secret("BASE_OS_URL"))
 df_bruto_mo, origem_mo, erro_mo, quando_mo = _carregar("MO", ARQUIVO_PADRAO_MO, arq_mo_up, _secret("BASE_MO_URL"))
+df_bruto_ss, origem_ss, erro_ss, quando_ss = _carregar("SS", ARQUIVO_PADRAO_SS, arq_ss_up, _secret("BASE_SS_URL"))
 
 if df_bruto is None:
     st.error(f"❌ {erro_base or ('Nenhuma base de OS encontrada. Coloque `' + ARQUIVO_PADRAO + '` na pasta do app, configure `BASE_OS_URL` em secrets (link do OneDrive/SharePoint) ou envie o arquivo pela barra lateral.')}")
     st.stop()
 if erro_mo:
     st.warning(f"⚠️ Base de mão de obra indisponível — o painel abre somente com as OS. {erro_mo}")
+if erro_ss:
+    st.warning(f"⚠️ Base de solicitações indisponível — o painel abre sem os dados cruzados das solicitações. {erro_ss}")
 
 try:
-    base_total, ap_total = preparar_base(df_bruto, df_bruto_mo)
+    base_total, ap_total, ss_total, erro_ss_prep = preparar_base(df_bruto, df_bruto_mo, df_bruto_ss)
 except Exception as e:
     if df_bruto_mo is None:
         st.error(f"❌ A base não está no formato esperado: {e}")
@@ -2510,13 +2674,17 @@ except Exception as e:
     st.warning(f"⚠️ A base de mão de obra não está no formato esperado ({e}). O painel abre somente com as OS.")
     df_bruto_mo = None
     try:
-        base_total, ap_total = preparar_base(df_bruto, None)
+        base_total, ap_total, ss_total, erro_ss_prep = preparar_base(df_bruto, None, df_bruto_ss)
     except Exception as e2:
         st.error(f"❌ A base não está no formato esperado: {e2}")
         st.stop()
 
 TEM_CUSTO = bool(base_total["CUSTO_TOT"].sum() > 0)
 TEM_MO = ap_total is not None and len(ap_total) > 0
+TEM_SS = ss_total is not None and len(ss_total) > 0
+if erro_ss_prep:
+    st.warning(f"⚠️ A base de solicitações não está no formato esperado ({erro_ss_prep}). "
+               "O painel abre sem os dados cruzados das solicitações.")
 
 # ---------- Unidades (coluna `unidade` do CSV) ----------
 st.sidebar.markdown("---")
@@ -2541,28 +2709,48 @@ unidade_escolhida = st.sidebar.selectbox("Escolha a Unidade", lista_unidades, ke
 base_perm = base_total[base_total["UNIDADE"].isin(unidades_ok)]
 # Apontamentos só das unidades liberadas (apontamentos sem OS correspondente nunca entram nos painéis)
 ap_perm = ap_total[ap_total["UNIDADE"].isin(unidades_ok)] if TEM_MO else None
+# Solicitações só das unidades liberadas (solicitações sem OS correspondente nunca entram nos painéis)
+ss_perm = ss_total[ss_total["UNIDADE"].isin(unidades_ok)] if TEM_SS else None
 st.sidebar.caption(f"Fonte: {origem_base} · {len(base_total):,} OS na base".replace(",", "."))
 if TEM_MO:
     st.sidebar.caption(f"Mão de obra: {origem_mo} · {len(ap_perm):,} apontamentos nas unidades liberadas".replace(",", "."))
+if TEM_SS:
+    st.sidebar.caption(f"Solicitações: {origem_ss} · {len(ss_perm):,} vinculadas às OS das unidades liberadas".replace(",", "."))
 
-if acesso_total and TEM_MO:
-    _q = qualidade_integracao(len(df_bruto_mo), ap_total, base_total)
+if acesso_total and (TEM_MO or TEM_SS):
     with st.sidebar.expander("🔗 Integração das bases"):
-        st.markdown(
-            f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}\n"
-            f"- **Mão de obra:** {_fmt_int(_q['linhas_mo'])} linhas · lida em {quando_mo:%d/%m %H:%M}\n"
-            f"- **Ligação** (idOrdemServico): {_fmt_int(_q['os_com_mo'])} de {_fmt_int(_q['os_total'])} OS têm apontamento; "
-            f"{_fmt_int(_q['conc_sem_mo'])} de {_fmt_int(_q['conc'])} concluídas estão sem mão de obra")
-        if _q["orfaos"]:
-            st.warning(f"{_fmt_int(_q['orfaos'])} apontamentos ({_fmt_int(_q['os_orfas'])} OS) não têm OS na base de OS "
-                       "e ficam fora dos painéis. Confira se as duas exportações são da mesma data.")
-        if _q["anomalos"]:
-            st.warning(f"{_fmt_int(_q['anomalos'])} apontamentos acima de {LIMITE_MIN_APONTAMENTO // 60} h seguidas "
-                       f"(≈ {_fmt_horas(_q['h_desc'])}) foram desconsiderados do total de horas.")
-        if _q["andamento"]:
-            st.caption(f"{_fmt_int(_q['andamento'])} apontamentos sem término (em andamento) contam 0 h.")
-        if _q["descartados"]:
-            st.caption(f"{_fmt_int(_q['descartados'])} linhas descartadas (duplicadas ou sem id da OS).")
+        if TEM_MO:
+            _q = qualidade_integracao(len(df_bruto_mo), ap_total, base_total)
+            st.markdown(
+                f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}\n"
+                f"- **Mão de obra:** {_fmt_int(_q['linhas_mo'])} linhas · lida em {quando_mo:%d/%m %H:%M}\n"
+                f"- **Ligação** (idOrdemServico): {_fmt_int(_q['os_com_mo'])} de {_fmt_int(_q['os_total'])} OS têm apontamento; "
+                f"{_fmt_int(_q['conc_sem_mo'])} de {_fmt_int(_q['conc'])} concluídas estão sem mão de obra")
+            if _q["orfaos"]:
+                st.warning(f"{_fmt_int(_q['orfaos'])} apontamentos ({_fmt_int(_q['os_orfas'])} OS) não têm OS na base de OS "
+                           "e ficam fora dos painéis. Confira se as duas exportações são da mesma data.")
+            if _q["anomalos"]:
+                st.warning(f"{_fmt_int(_q['anomalos'])} apontamentos acima de {LIMITE_MIN_APONTAMENTO // 60} h seguidas "
+                           f"(≈ {_fmt_horas(_q['h_desc'])}) foram desconsiderados do total de horas.")
+            if _q["andamento"]:
+                st.caption(f"{_fmt_int(_q['andamento'])} apontamentos sem término (em andamento) contam 0 h.")
+            if _q["descartados"]:
+                st.caption(f"{_fmt_int(_q['descartados'])} linhas descartadas (duplicadas ou sem id da OS).")
+        else:
+            st.markdown(f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}")
+        if TEM_SS:
+            _qs = qualidade_integracao_ss(len(df_bruto_ss), ss_total, base_total)
+            st.markdown(
+                f"- **Solicitações:** {_fmt_int(_qs['linhas_ss'])} linhas · lida em {quando_ss:%d/%m %H:%M}\n"
+                f"- **Ligação** (idOrdemServico): {_fmt_int(_qs['vinculadas'])} solicitações vinculadas a "
+                f"{_fmt_int(_qs['os_com_ss'])} de {_fmt_int(_qs['os_total'])} OS")
+            if _qs["orfaos"]:
+                st.warning(f"{_fmt_int(_qs['orfaos'])} solicitações apontam para uma OS que não está na base de OS "
+                           "e ficam fora dos painéis. Confira se as exportações são da mesma data.")
+            if _qs["sem_os"]:
+                st.caption(f"{_fmt_int(_qs['sem_os'])} solicitações ainda não geraram OS (rejeitadas, pendentes ou canceladas).")
+            if _qs["descartados"]:
+                st.caption(f"{_fmt_int(_qs['descartados'])} linhas descartadas (solicitação duplicada).")
 
 # ==========================================
 # CORPO PRINCIPAL DO APLICATIVO
