@@ -1198,14 +1198,32 @@ def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None):
             ss, erro_ss = None, str(e)
     if ss is None:
         d = _colunas_ss_vazias(d)
-
-    # Texto completo (sem acentos, minúsculo) para pesquisa e chat (inclui os manutentores)
-    texto = pd.Series("", index=d.index)
-    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"] + COLUNAS_TEXTO_SS:
-        texto = texto + " " + d[c].fillna("").astype(str)
-    d["TEXTO_COMPLETO"] = texto.map(_norm)
-    return d, ap, ss, erro_ss
-
+    # -------------------------------------------------
+    # SOLICITANTE EFETIVO DA ORDEM DE SERVIÇO
+    # Prioriza o solicitante da OS.
+    # Se estiver vazio, utiliza o solicitante da SS vinculada.
+    # -------------------------------------------------
+    if "SOLICITANTE" not in d.columns:
+        d["SOLICITANTE"] = None
+    
+    d["SOLICITANTE"] = (
+        d["SOLICITANTE"]
+        .replace(r"^\s*$", np.nan, regex=True)
+    )
+    
+    if "SS_SOLICITANTE" in d.columns:
+        d["SOLICITANTE"] = d["SOLICITANTE"].fillna(
+            d["SS_SOLICITANTE"]
+        )
+    
+    d["SOLICITANTE"] = d["SOLICITANTE"].fillna("Não informado")  
+    
+        # Texto completo (sem acentos, minúsculo) para pesquisa e chat (inclui os manutentores)
+        texto = pd.Series("", index=d.index)
+        for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"] + COLUNAS_TEXTO_SS:
+            texto = texto + " " + d[c].fillna("").astype(str)
+        d["TEXTO_COMPLETO"] = texto.map(_norm)
+        return d, ap, ss, erro_ss
 
 def exportar_formato_csv(d: pd.DataFrame) -> bytes:
     """Devolve as OS no MESMO formato do arquivo de entrada (OrdemServico[Column1.xxx])."""
@@ -1555,11 +1573,39 @@ def _colunas_exibicao(d: pd.DataFrame) -> list:
 
 def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
     """Colunas mostradas à IA do chat: as da tabela do painel + os dados cruzados da solicitação (SS_*)."""
-    cols = _colunas_exibicao(d)
-    if "SS_QTD" in d.columns and (d["SS_QTD"] > 0).any():
-        cols += [c for c in ["SS_CODIGO", "SS_STATUS", "SS_DATA", "SS_SOLICITANTE", "SS_LOCAL",
-                             "SS_DIAS_ATE_ABERTURA", "SS_DIAS_ATE_FINALIZACAO"] if c in d.columns]
-    return cols
+    
+def _colunas_exibicao(d: pd.DataFrame) -> list:
+    base = [
+        "CÓDIGO",
+        "UNIDADE",
+        "ABERTO EM",
+        "EXEC. PREVISTA",
+        "FINALIZAÇÃO",
+        "STATUS",
+        "TIPO DE MANUTENÇÃO",
+        "PRIORIDADE",
+        "TIPO DE FALHA",
+        "PLANO DE MANUTENÇÃO",
+        "CATEGORIA_NLP",
+        "SINTOMA",
+        "CAUSA DO DEFEITO",
+        "SOLUÇÃO DO DEFEITO",
+        "OBSERVAÇÃO ABERTURA",
+        "SOLICITANTE"
+    ]
+
+    if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
+        base.append("CUSTO_TOT")
+
+    # Exibe os manutentores mesmo quando ainda não existem horas apontadas
+    if "MO_MANUTENTORES" in d.columns:
+        base.append("MO_MANUTENTORES")
+
+    # Horas continuam condicionadas à existência de apontamentos
+    if "MO_HORAS" in d.columns:
+        base.append("MO_HORAS")
+
+    return list(dict.fromkeys(c for c in base if c in d.columns))
 
 
 def registros_para_texto(d: pd.DataFrame, limite_txt: int = 400) -> str:
