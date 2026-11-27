@@ -1,4 +1,4 @@
-  """
+"""
 Gerenciador de OS & Relatórios IA  —  duas bases correlacionadas (OrdemServico + MaoDeObra)
 
 • OrdemServico.csv  : 1 linha por OS (dashboard, painel das unidades, NLP, pesquisa, relatórios de IA e chat).
