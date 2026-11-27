@@ -1560,52 +1560,52 @@ def _aplicar_filtro(d: pd.DataFrame, f: dict) -> pd.DataFrame:
 
 
 
-def _colunas_exibicao(d: pd.DataFrame) -> list:
-    base = ["CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA", "FINALIZAÇÃO", "STATUS", "TIPO DE MANUTENÇÃO",
-            "PRIORIDADE", "TIPO DE FALHA", "PLANO DE MANUTENÇÃO", "CATEGORIA_NLP", "SINTOMA",
-            "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA", "SOLICITANTE"]
-    if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
-        base.append("CUSTO_TOT")
-    if "MO_HORAS" in d.columns and d["MO_HORAS"].sum() > 0:
-        base += ["MO_HORAS", "MO_MANUTENTORES"]
-    return [c for c in base if c in d.columns]
-
-
-def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
-    """Colunas mostradas à IA do chat: as da tabela do painel + os dados cruzados da solicitação (SS_*)."""
+    def _colunas_exibicao(d: pd.DataFrame) -> list:
+        base = ["CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA", "FINALIZAÇÃO", "STATUS", "TIPO DE MANUTENÇÃO",
+                "PRIORIDADE", "TIPO DE FALHA", "PLANO DE MANUTENÇÃO", "CATEGORIA_NLP", "SINTOMA",
+                "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA", "SOLICITANTE"]
+        if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
+            base.append("CUSTO_TOT")
+        if "MO_HORAS" in d.columns and d["MO_HORAS"].sum() > 0:
+            base += ["MO_HORAS", "MO_MANUTENTORES"]
+        return [c for c in base if c in d.columns]
     
-def _colunas_exibicao(d: pd.DataFrame) -> list:
-    base = [
-        "CÓDIGO",
-        "UNIDADE",
-        "ABERTO EM",
-        "EXEC. PREVISTA",
-        "FINALIZAÇÃO",
-        "STATUS",
-        "TIPO DE MANUTENÇÃO",
-        "PRIORIDADE",
-        "TIPO DE FALHA",
-        "PLANO DE MANUTENÇÃO",
-        "CATEGORIA_NLP",
-        "SINTOMA",
-        "CAUSA DO DEFEITO",
-        "SOLUÇÃO DO DEFEITO",
-        "OBSERVAÇÃO ABERTURA",
-        "SOLICITANTE"
-    ]
-
-    if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
-        base.append("CUSTO_TOT")
-
-    # Exibe os manutentores mesmo quando ainda não existem horas apontadas
-    if "MO_MANUTENTORES" in d.columns:
-        base.append("MO_MANUTENTORES")
-
-    # Horas continuam condicionadas à existência de apontamentos
-    if "MO_HORAS" in d.columns:
-        base.append("MO_HORAS")
-
-    return list(dict.fromkeys(c for c in base if c in d.columns))
+    
+    def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
+        """Colunas mostradas à IA do chat: as da tabela do painel + os dados cruzados da solicitação (SS_*)."""
+        
+    def _colunas_exibicao(d: pd.DataFrame) -> list:
+        base = [
+            "CÓDIGO",
+            "UNIDADE",
+            "ABERTO EM",
+            "EXEC. PREVISTA",
+            "FINALIZAÇÃO",
+            "STATUS",
+            "TIPO DE MANUTENÇÃO",
+            "PRIORIDADE",
+            "TIPO DE FALHA",
+            "PLANO DE MANUTENÇÃO",
+            "CATEGORIA_NLP",
+            "SINTOMA",
+            "CAUSA DO DEFEITO",
+            "SOLUÇÃO DO DEFEITO",
+            "OBSERVAÇÃO ABERTURA",
+            "SOLICITANTE"
+        ]
+    
+        if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
+            base.append("CUSTO_TOT")
+    
+        # Exibe os manutentores mesmo quando ainda não existem horas apontadas
+        if "MO_MANUTENTORES" in d.columns:
+            base.append("MO_MANUTENTORES")
+    
+        # Horas continuam condicionadas à existência de apontamentos
+        if "MO_HORAS" in d.columns:
+            base.append("MO_HORAS")
+    
+        return list(dict.fromkeys(c for c in base if c in d.columns))
 
 
 def registros_para_texto(d: pd.DataFrame, limite_txt: int = 400) -> str:
