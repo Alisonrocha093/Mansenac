@@ -3033,7 +3033,6 @@ if st.session_state.aba_ativa == "dash":
                       ([f"Solicitante: {', '.join(solic_escolhidos)}"] if solic_escolhidos else [])
     filtros_txt = (" · " + " · ".join(_esc(t) for t in _filtros_ativos)) if _filtros_ativos else ""
 
-
     # ---------- Faixa executiva ----------
     if d["ABERTO EM"].notna().any():
         periodo_txt = f"{d['ABERTO EM'].min():%d/%m/%Y} a {d['ABERTO EM'].max():%d/%m/%Y}"
@@ -3493,7 +3492,7 @@ if st.session_state.aba_ativa == "dash":
     # =================================================================
     # 9) DETALHAMENTO
     # =================================================================
- secao("📋 Detalhamento das OS")
+    secao("📋 Detalhamento das OS")
     with st.expander("Abrir tabela detalhada", expanded=False):
         visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Pendentes / Abertas", "Canceladas"]
         if TEM_CUSTO:
@@ -3538,7 +3537,6 @@ if st.session_state.aba_ativa == "dash":
         st.download_button("⬇️ Baixar OS filtradas (CSV no mesmo formato da base)",
                            exportar_formato_csv(base_det), file_name="OrdemServico_filtrado.csv",
                            mime="text/csv", key="dash_download")
-
 
 elif st.session_state.aba_ativa == "busca":
     st.subheader("🔍 Pesquisa Textual & Geração de Relatórios por IA")
