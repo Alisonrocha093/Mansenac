@@ -2161,8 +2161,8 @@ def desenhar_navegacao():
     itens = [
         ("dash", "📊 Dashboard Geral", True),
         ("unidades", "🏢 Todas as Unidades", True),
-        ("busca", "🔍 Pesquisa & Relatórios", False),
-        ("nlp", "🏷️ Classificação (NLP)", True),
+       # ("busca", "🔍 Pesquisa & Relatórios", False),
+       # ("nlp", "🏷️ Classificação (NLP)", True),
         ("chat", "💬 Chat Inteligente", True),
     ]
     with st.container(key="nav_abas"):
@@ -3711,8 +3711,8 @@ elif st.session_state.aba_ativa == "chat":
 
     # ---- Histórico da conversa ----
     st.markdown("---")
-    if not st.session_state.mensagens_chat:
-        st.info("Faça sua primeira pergunta acima 👆")
+   # if not st.session_state.mensagens_chat:
+     #   st.info("Faça sua primeira pergunta acima 👆")
     for msg in st.session_state.mensagens_chat:
         with st.chat_message(msg["role"]):
             if msg.get("busca"):
