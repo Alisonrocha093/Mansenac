@@ -149,47 +149,60 @@ st.markdown("""
     .main-header { font-size: 2.2rem; color: #F1F5F9; font-weight: 700; margin-bottom: 0px; letter-spacing: -.01em; }
     .sub-header  { font-size: 1.1rem; color: var(--muted); margin-bottom: 20px; }
 
-    /* ---------- Faixa executiva (hero) ---------- */
+    /* ---------- Layout compacto ---------- */
+    [data-testid="stMainBlockContainer"], .block-container { padding-left: 2rem !important; padding-right: 2rem !important; }
+    [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] { gap: .6rem; }
+
+    /* ---------- Cabeçalho da página ---------- */
+    .main-header { font-size: 1.6rem; color: #F1F5F9; font-weight: 700; margin-bottom: 0px; letter-spacing: -.01em; }
+    .sub-header  { font-size: .95rem; color: var(--muted); margin-bottom: 12px; }
+
+    /* ---------- Faixa de contexto (hero) ---------- */
     .hero {
-        background: linear-gradient(135deg, #0F2A5C 0%, #1D4ED8 100%);
-        padding: 22px 28px; border-radius: 14px; color: #fff;
-        display: flex; justify-content: space-between; align-items: center; gap: 16px;
-        margin-bottom: 18px; border: 1px solid rgba(96,165,250,.35);
-        box-shadow: 0 6px 22px rgba(0,0,0,.45);
+        background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+        padding: 9px 16px; border-radius: 6px; color: #fff;
+        display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 8px;
     }
-    .hero-title { font-size: 1.6rem; font-weight: 700; line-height: 1.2; }
-    .hero-sub   { font-size: .95rem; opacity: .85; margin-top: 4px; }
+    .hero-title { font-size: .95rem; font-weight: 700; line-height: 1.2; letter-spacing: .08em; text-transform: uppercase; color: #F1F5F9; }
+    .hero-sub   { font-size: .78rem; color: var(--muted); margin-top: 2px; }
     .hero-badge {
-        background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.35);
-        padding: 8px 16px; border-radius: 999px; font-weight: 600; white-space: nowrap;
+        background: rgba(96,165,250,.10); border: 1px solid rgba(96,165,250,.35); color: #BFDBFE;
+        padding: 4px 12px; border-radius: 4px; font-weight: 600; font-size: .8rem; white-space: nowrap;
+        font-family: ui-monospace, "SF Mono", Consolas, monospace;
     }
 
-    /* ---------- Cards de KPI ---------- */
+    /* ---------- Cards de KPI (grade única, compacta) ---------- */
+    .kpi-wrap { container-type: inline-size; container-name: kpi; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(var(--n, 6), minmax(0, 1fr)); gap: 8px; }
+    @container kpi (max-width: 1000px) { .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); } }
+    @container kpi (max-width: 560px)  { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi-card {
-        background: var(--surface); border: 1px solid var(--border); border-left: 5px solid var(--accent);
-        border-radius: 12px; padding: 14px 16px; height: 100%;
-        box-shadow: 0 2px 8px rgba(0,0,0,.35);
-        transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+        background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+        border-radius: 6px; padding: 8px 10px; height: 100%; box-sizing: border-box;
+        transition: background .15s ease, border-color .15s ease;
     }
-    .kpi-card:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgba(0,0,0,.5); background: var(--surface-2); }
-    .kpi-title { font-size: .72rem; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
-    .kpi-value { font-size: 1.65rem; font-weight: 700; margin: 4px 0 2px; line-height: 1.15; }
-    .kpi-sub   { font-size: .78rem; color: var(--muted); min-height: 1.1em; }
-    .kpi-delta { font-weight: 600; margin-left: 4px; }
+    .kpi-card:hover { background: var(--surface-2); border-color: #334155; }
+    .kpi-title { font-size: .62rem; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+                 font-weight: 600; line-height: 1.15; min-height: 2.3em; }
+    .kpi-value { font-size: clamp(1.05rem, 1.35vw, 1.4rem); font-weight: 700; margin: 2px 0 2px; line-height: 1.1;
+                 font-family: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+                 font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .kpi-sub   { font-size: .68rem; color: var(--muted); line-height: 1.25; }
+    .kpi-delta { font-weight: 600; margin-left: 4px; white-space: nowrap; }
 
     /* ---------- Seções e títulos de gráficos ---------- */
     .section-title {
-        font-size: 1.05rem; font-weight: 700; color: #F1F5F9;
-        margin: 28px 0 6px; padding-bottom: 6px; border-bottom: 2px solid var(--border);
+        font-size: .74rem; font-weight: 700; color: #93A4C3; letter-spacing: .12em; text-transform: uppercase;
+        margin: 16px 0 4px; padding-bottom: 4px; border-bottom: 1px solid var(--border);
     }
-    .chart-title { font-size: 1.25rem; font-weight: 700; color: var(--text); margin: 8px 0 0; }
-    .chart-note  { font-size: .95rem; color: #7C8AA5; margin: 0 0 4px; }
+    .chart-title { font-size: .92rem; font-weight: 600; color: var(--text); margin: 2px 0 0; }
+    .chart-note  { font-size: .74rem; color: #7C8AA5; margin: 0 0 2px; }
 
     /* ---------- Destaques automáticos ---------- */
-    .insights { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 4px; }
+    .insights { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 2px; }
     .chip {
-        background: rgba(96,165,250,.12); border: 1px solid rgba(96,165,250,.35); color: #BFDBFE;
-        padding: 6px 12px; border-radius: 999px; font-size: .82rem;
+        background: rgba(96,165,250,.08); border: 1px solid rgba(96,165,250,.30); color: #BFDBFE;
+        padding: 3px 9px; border-radius: 4px; font-size: .74rem;
     }
 
     /* ---------- Barra lateral compacta ---------- */
@@ -197,13 +210,21 @@ st.markdown("""
         height: 100vh; padding-top: 0.5rem; padding-bottom: 0.5rem;
         display: flex; flex-direction: column; justify-content: flex-start;
     }
-    [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.18rem !important; }
-    [data-testid="stSidebar"] hr { margin-top: 0.35rem !important; margin-bottom: 0.35rem !important; }
-    [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {
-        font-size: 1.02rem !important; margin: 0.35rem 0 !important;
+    [data-testid="stSidebarUserContent"] { padding-top: .4rem !important; }
+    [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: .35rem !important; }
+    [data-testid="stSidebar"] hr { margin-top: 0.4rem !important; margin-bottom: 0.4rem !important; }
+    .side-brand { font-size: .72rem; font-weight: 700; letter-spacing: .16em; color: var(--accent); }
+    .side-user  { font-size: .8rem; color: var(--text-2); padding-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .side-label {
+        font-size: .66rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--muted);
+        margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--border);
     }
-    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p { font-size: 0.82rem !important; }
-    [data-testid="stSidebar"] button { min-height: 2.15rem !important; padding-top: 0.2rem !important; padding-bottom: 0.2rem !important; }
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p { font-size: .72rem; color: var(--muted); }
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] { min-height: 0; margin-bottom: -.15rem; }
+    [data-testid="stSidebar"] [data-baseweb="select"] > div { min-height: 34px; font-size: .84rem; }
+    [data-testid="stSidebar"] button { min-height: 2rem; padding-top: 2px; padding-bottom: 2px; }
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary { padding: .35rem .6rem; font-size: .8rem; }
+    [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] { padding: 8px !important; }
 
     footer { visibility: hidden; }
 
@@ -2364,31 +2385,38 @@ def renderizar_painel_unidades(base_perm, unidades):
     tempo_geral = f"{geral['tempo']:.1f} dias".replace(".", ",") if pd.notna(geral["tempo"]) else "N/A"
     n_crit = sum(1 for r in registros if r["m"]["sit"] == "Crítico")
     n_ativas = sum(1 for r in registros if r["m"]["total"] > 0)
-    k = st.columns(6)
-    ultimo_card = (card_kpi("Custo total", moeda_curta(geral["custo"]), PALETA["vermelho"],
-                            f"Mat. {moeda_curta(geral['mat'])} · MO {moeda_curta(geral['moe'])}")
-                   if TEM_CUSTO else
-                   card_kpi("Atrasadas", _fmt_int(geral["atras"]), PALETA["vermelho"],
-                            "execução prevista vencida"))
-    cards = [
-        card_kpi("Unidades monitoradas", _fmt_int(n_ativas), PALETA["azul"],
-                 f"{n_crit} em situação crítica" if n_crit else "nenhuma em situação crítica"),
-        card_kpi("Total de OS", _fmt_int(geral["total"]), PALETA["azul_claro"], "todas as unidades"),
-        card_kpi("Conformidade geral", _fmt_pct(geral["conf"]), geral["cor"],
-                 f"{_fmt_int(geral['conc'])} concl. ÷ ({_fmt_int(geral['conc'])} + {_fmt_int(geral['pend'])} pend.) · meta ≥ {META_CONFORMIDADE}%"),
-        card_kpi("Backlog", _fmt_int(geral["pend"]), PALETA["roxo"], f"{_fmt_int(geral['pend30'])} há mais de 30 dias"),
-        card_kpi("Tempo médio", tempo_geral, PALETA["teal"], "previsto → finalização"),
-        ultimo_card,
-    ]
-    for col, card in zip(k, cards):
-        with col:
-            st.markdown(card, unsafe_allow_html=True)
+    card5 = (card_kpi("Custo total", moeda_curta(custo_tot), PALETA["vermelho"],
+                      f"Mat. {moeda_curta(custo_mat)} · MO {moeda_curta(custo_moe)}", delta_custo, inverso=True)
+             if TEM_CUSTO else
+             card_kpi("Atrasadas", fmt_int(n_atras), PALETA["vermelho"], "execução prevista vencida"))
 
-    if TEM_MO:
-        st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
-        for col, card in zip(st.columns(4), cards_mao_de_obra(df_p)):
-            with col:
-                st.markdown(card, unsafe_allow_html=True)
+    abertas = d["STATUS_GRUPO"].isin(["Pendentes / Abertas", "Programadas"])
+    n_alta = int(((d["PRIORIDADE"] == "ALTA") & abertas).sum())
+    n_emerg = int(d[col_tipo_servico].str.contains("EMERG", na=False).sum())
+    tr = d["TEMPO_RESOLUCAO_DIAS"].mean()
+    tr_txt = f"{tr:.1f} dias".replace(".", ",") if pd.notna(tr) else "N/A"
+
+    cards = [
+        card_kpi("Total de OS", fmt_int(total_os), PALETA["azul"], "no período", delta_os, inverso=True),
+        card_kpi("Concluídas", fmt_int(n_conc), PALETA["verde"], f"{pct_conc:.1f}% do total".replace(".", ",")),
+        card_kpi("Backlog", fmt_int(n_pend), PALETA["roxo"], f"{fmt_int(n_prog)} programadas"),
+        card_kpi("Conformidade", conf_txt, PALETA["azul_claro"],
+                 f"{fmt_int(n_conc)} concl. ÷ ({fmt_int(n_conc)} + {fmt_int(n_pend)} pend.)"),
+        card5,
+        card_kpi("Tempo médio", tempo_txt, PALETA["teal"], "previsto → finalização"),
+        card_kpi("Tempo de resolução", tr_txt, PALETA["azul_claro"], "abertura → finalização"),
+        card_kpi("Canceladas", fmt_int(n_canc), PALETA["cinza"], f"{n_canc / total_os * 100:.1f}% do total".replace(".", ",")),
+        card_kpi("Prioridade ALTA em aberto", fmt_int(n_alta), PALETA["laranja"], "pendentes + programadas"),
+        card_kpi("Corretivas emergenciais", fmt_int(n_emerg), PALETA["vermelho"],
+                 f"{n_emerg / total_os * 100:.1f}% do total".replace(".", ",")),
+    ]
+    if TEM_MO:   # mão de obra (2ª base ligada pelo id da OS)
+        cards += cards_mao_de_obra(d)
+
+    # Grade única em 2 linhas equilibradas (7+7 com mão de obra, 5+5 sem)
+    n_cols = (len(cards) + 1) // 2
+    st.markdown(f'<div class="kpi-wrap"><div class="kpi-grid" style="--n:{n_cols};">{"".join(cards)}</div></div>',
+                unsafe_allow_html=True)
 
     # ---------- Destaques automáticos ----------
     ativas = [r for r in registros if r["m"]["total"] > 0 and pd.notna(r["m"]["conf"])]
@@ -2635,11 +2663,16 @@ def renderizar_painel_unidades(base_perm, unidades):
 # ==========================================
 # INTERFACE GRÁFICA (BARRA LATERAL)
 # ==========================================
-st.sidebar.title("⚙️ Configurações")
+def _side_titulo(txt):
+    st.sidebar.markdown(f'<div class="side-label">{txt}</div>', unsafe_allow_html=True)
 
-st.sidebar.markdown(f"👤 Logado como: **{st.session_state.get('usuario_atual', 'Usuário')}**")
 
-if st.sidebar.button("🚪 Sair", use_container_width=True, type="secondary"):
+st.sidebar.markdown('<div class="side-brand">⚙️ CONFIGURAÇÕES</div>', unsafe_allow_html=True)
+
+_col_usr, _col_sair = st.sidebar.columns([3, 2])
+_col_usr.markdown(f'<div class="side-user">👤 <b>{_esc(str(st.session_state.get("usuario_atual", "Usuário")))}</b></div>',
+                  unsafe_allow_html=True)
+if _col_sair.button("🚪 Sair", use_container_width=True, type="secondary"):
     st.session_state.autenticado = False
     st.session_state.usuario_atual = ""
     st.session_state.precisa_trocar_senha = False
@@ -2663,8 +2696,6 @@ with st.sidebar.expander("🔑 Alterar minha senha"):
             else:
                 erro = _definir_nova_senha(st.session_state.get("usuario_atual", ""), senha_nova, senha_conf)
                 st.error(erro) if erro else st.success("✅ Senha alterada.")
-
-st.sidebar.markdown("---")
 
 groq_api_key_input = ""
 try:
@@ -2705,11 +2736,16 @@ def unidades_permitidas_do_usuario(usuario, todas):
 usuario_logado = st.session_state.get("usuario_atual", "")
 acesso_total = "*" in _acesso_bruto(usuario_logado)
 
-# ---------- Atualização dos dados ----------
-# Bases são carregadas por configuração (Secrets) ou arquivos locais.
-# Uploads manuais removidos da interface para manter a navegação compacta.
-arq_os_up = arq_mo_up = arq_ss_up = None
-if st.sidebar.button("↻ Atualizar dados", use_container_width=True, key="side_recarregar"):
+# ---------- Bases de dados (OrdemServico.csv + MaoDeObra.csv) ----------
+# Envio manual de arquivo só para quem tem acesso a todas as unidades (escondido num expander fechado)
+if acesso_total:
+    with st.sidebar.expander("📤 Enviar bases manualmente", expanded=False):
+        arq_os_up = st.file_uploader("OrdemServico", type=["csv", "xls", "xlsx"], key="up_os")
+        arq_mo_up = st.file_uploader("MaoDeObra", type=["csv", "xls", "xlsx"], key="up_mo")
+        arq_ss_up = st.file_uploader("SolicitacaoServico", type=["csv", "xls", "xlsx"], key="up_ss")
+else:
+    arq_os_up = arq_mo_up = arq_ss_up = None
+if st.sidebar.button("🔄 Recarregar dados", use_container_width=True, key="side_recarregar"):
     carregar_base.clear()
     preparar_base.clear()
     st.rerun()
@@ -2766,8 +2802,7 @@ if erro_ss_prep:
                "O painel abre sem os dados cruzados das solicitações.")
 
 # ---------- Unidades (coluna `unidade` do CSV) ----------
-st.sidebar.markdown("---")
-st.sidebar.subheader("📂 Seleção de Unidade")
+_side_titulo("📂 Unidade")
 
 unidades_base = base_total["UNIDADE"].value_counts().index.tolist()
 unidades_ok = unidades_permitidas_do_usuario(usuario_logado, unidades_base)
@@ -2784,13 +2819,47 @@ lista_unidades = ([VISAO_GERAL] if len(unidades_ok) > 1 else []) + unidades_ok
 if st.session_state.get("unidade_sel") not in lista_unidades:
     st.session_state.pop("unidade_sel", None)
 
-unidade_escolhida = st.sidebar.selectbox("Escolha a Unidade", lista_unidades, key="unidade_sel")
+unidade_escolhida = st.sidebar.selectbox("Unidade", lista_unidades, key="unidade_sel", label_visibility="collapsed")
 base_perm = base_total[base_total["UNIDADE"].isin(unidades_ok)]
 # Apontamentos só das unidades liberadas (apontamentos sem OS correspondente nunca entram nos painéis)
 ap_perm = ap_total[ap_total["UNIDADE"].isin(unidades_ok)] if TEM_MO else None
 # Solicitações só das unidades liberadas (solicitações sem OS correspondente nunca entram nos painéis)
 ss_perm = ss_total[ss_total["UNIDADE"].isin(unidades_ok)] if TEM_SS else None
-# Informações de origem e diagnóstico das bases ocultadas para simplificar a barra lateral.
+
+if acesso_total and (TEM_MO or TEM_SS):
+    with st.sidebar.expander("🔗 Integração das bases"):
+        if TEM_MO:
+            _q = qualidade_integracao(len(df_bruto_mo), ap_total, base_total)
+            st.markdown(
+                f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}\n"
+                f"- **Mão de obra:** {_fmt_int(_q['linhas_mo'])} linhas · lida em {quando_mo:%d/%m %H:%M}\n"
+                f"- **Ligação** (idOrdemServico): {_fmt_int(_q['os_com_mo'])} de {_fmt_int(_q['os_total'])} OS têm apontamento; "
+                f"{_fmt_int(_q['conc_sem_mo'])} de {_fmt_int(_q['conc'])} concluídas estão sem mão de obra")
+            if _q["orfaos"]:
+                st.warning(f"{_fmt_int(_q['orfaos'])} apontamentos ({_fmt_int(_q['os_orfas'])} OS) não têm OS na base de OS "
+                           "e ficam fora dos painéis. Confira se as duas exportações são da mesma data.")
+            if _q["anomalos"]:
+                st.warning(f"{_fmt_int(_q['anomalos'])} apontamentos acima de {LIMITE_MIN_APONTAMENTO // 60} h seguidas "
+                           f"(≈ {_fmt_horas(_q['h_desc'])}) foram desconsiderados do total de horas.")
+            if _q["andamento"]:
+                st.caption(f"{_fmt_int(_q['andamento'])} apontamentos sem término (em andamento) contam 0 h.")
+            if _q["descartados"]:
+                st.caption(f"{_fmt_int(_q['descartados'])} linhas descartadas (duplicadas ou sem id da OS).")
+        else:
+            st.markdown(f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}")
+        if TEM_SS:
+            _qs = qualidade_integracao_ss(len(df_bruto_ss), ss_total, base_total)
+            st.markdown(
+                f"- **Solicitações:** {_fmt_int(_qs['linhas_ss'])} linhas · lida em {quando_ss:%d/%m %H:%M}\n"
+                f"- **Ligação** (idOrdemServico): {_fmt_int(_qs['vinculadas'])} solicitações vinculadas a "
+                f"{_fmt_int(_qs['os_com_ss'])} de {_fmt_int(_qs['os_total'])} OS")
+            if _qs["orfaos"]:
+                st.warning(f"{_fmt_int(_qs['orfaos'])} solicitações apontam para uma OS que não está na base de OS "
+                           "e ficam fora dos painéis. Confira se as exportações são da mesma data.")
+            if _qs["sem_os"]:
+                st.caption(f"{_fmt_int(_qs['sem_os'])} solicitações ainda não geraram OS (rejeitadas, pendentes ou canceladas).")
+            if _qs["descartados"]:
+                st.caption(f"{_fmt_int(_qs['descartados'])} linhas descartadas (solicitação duplicada).")
 
 # ==========================================
 # CORPO PRINCIPAL DO APLICATIVO
@@ -2830,26 +2899,25 @@ if df.empty:
 # ==========================================
 # FILTROS DO DASHBOARD
 # ==========================================
-st.sidebar.markdown("---")
-st.sidebar.subheader("🎯 Filtros Dashboard")
+_side_titulo("🎯 Filtros")
 
 df_filtrado_dashboard = df.copy()
 
 lista_status = ["Todos"] + sorted(df["STATUS"].dropna().unique())
-status_escolhido = st.sidebar.selectbox("Filtrar por Status", lista_status)
+status_escolhido = st.sidebar.selectbox("Status", lista_status)
 if status_escolhido != "Todos":
     df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard["STATUS"] == status_escolhido]
 
 # 🛠️ Tipo de manutenção (valores reais da base: CORRETIVA PROGRAMADA, CORRETIVA EMERGENCIAL, CHECKLIST, ROTEIRO, MELHORIA)
 lista_tipos = ["Todos"] + df[col_tipo_servico].value_counts().index.tolist()
-tipo_escolhido = st.sidebar.selectbox("Filtrar por Tipo", lista_tipos)
+tipo_escolhido = st.sidebar.selectbox("Tipo de manutenção", lista_tipos)
 if tipo_escolhido != "Todos":
     df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard[col_tipo_servico] == tipo_escolhido]
 
 # Prioridade
 ordem_prio = {"ALTA": 0, "MEDIA": 1, "MÉDIA": 1, "BAIXA": 2}
 lista_prio = ["Todas"] + sorted(df["PRIORIDADE"].dropna().unique(), key=lambda p: ordem_prio.get(p, 9))
-prio_escolhida = st.sidebar.selectbox("Filtrar por Prioridade", lista_prio)
+prio_escolhida = st.sidebar.selectbox("Prioridade", lista_prio)
 if prio_escolhida != "Todas":
     df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard["PRIORIDADE"] == prio_escolhida]
 
@@ -2858,20 +2926,19 @@ manut_escolhidos, solic_escolhidos = [], []
 if TEM_MO:
     _opc_manut = opcoes_manutentores(df)
     if _opc_manut:
-        manut_escolhidos = st.sidebar.multiselect("Filtrar por Manutentor", _opc_manut,
+        manut_escolhidos = st.sidebar.multiselect("Manutentor", _opc_manut,
                                                   key=f"f_manut_{unidade_escolhida}", placeholder="Todos")
 _opc_solic = opcoes_solicitantes(df)
 if _opc_solic:
-    solic_escolhidos = st.sidebar.multiselect("Filtrar por Solicitante", _opc_solic,
+    solic_escolhidos = st.sidebar.multiselect("Solicitante", _opc_solic,
                                               key=f"f_solic_{unidade_escolhida}", placeholder="Todos")
 df_filtrado_dashboard = filtrar_manut_solic(df_filtrado_dashboard, manut_escolhidos, solic_escolhidos)
 
 # 📅 Período
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 📅 Filtrar por Período")
+_side_titulo("📅 Período")
 
 OPCOES_DATA = {"Execução prevista": "EXEC. PREVISTA", "Abertura": "ABERTO EM", "Finalização": "FINALIZAÇÃO"}
-base_data = st.sidebar.radio("Período baseado em", list(OPCOES_DATA), key="base_data_periodo",
+base_data = st.sidebar.selectbox("Data de referência", list(OPCOES_DATA), key="base_data_periodo",
                              help="Para OS programadas, use 'Execução prevista' (padrão): mostra o que será executado no intervalo.")
 coluna_data = OPCOES_DATA[base_data]
 datas_ref = df[coluna_data].dropna()
@@ -2879,7 +2946,8 @@ datas_ref = df[coluna_data].dropna()
 if not datas_ref.empty:
     data_minima, data_maxima = datas_ref.min(), datas_ref.max()
     periodo_selecionado = st.sidebar.date_input(
-        label="Selecione o intervalo (Início / Fim):",
+        label="Intervalo",
+        label_visibility="collapsed",
         value=(data_minima.date(), data_maxima.date()),
         min_value=data_minima.date(),
         max_value=data_maxima.date(),
@@ -2899,7 +2967,6 @@ if not datas_ref.empty:
                 mask_periodo = mask_periodo | datas.isna()
             df_filtrado_dashboard = df_filtrado_dashboard[mask_periodo].copy()
 
-        st.sidebar.success(f"Período: {data_inicio.strftime('%d/%m/%Y')} até {data_fim.strftime('%d/%m/%Y')}")
 else:
     st.sidebar.info(f"Coluna de data ('{coluna_data}') sem valores nesta unidade.")
 
@@ -2943,7 +3010,7 @@ def barras_valores(serie, key, cor, fmt_fn, altura=340):
     mostrar(fig, key=key)
 
 
-def barras_top(serie, titulo_key, cor, n=8, altura=320, texto_fn=None):
+def barras_top(serie, titulo_key, cor, n=8, altura=270, texto_fn=None):
     """Ranking horizontal simples (top n) de uma coluna categórica."""
     s = serie.dropna().astype(str)
     if s.empty:
@@ -3097,7 +3164,7 @@ if st.session_state.aba_ativa == "dash":
                              {"range": [60, 85], "color": "rgba(251,191,36,.22)"},
                              {"range": [85, 100], "color": "rgba(52,211,153,.22)"}],
                    "threshold": {"line": {"color": "#F1F5F9", "width": 3}, "thickness": 0.8, "value": 85}}))
-        estilizar(fig_g, 280, legenda=False)
+        estilizar(fig_g, 230, legenda=False)
         fig_g.update_layout(margin=dict(t=30, b=0, l=20, r=20))
         mostrar(fig_g, key="dash_gauge")
 
@@ -3110,7 +3177,7 @@ if st.session_state.aba_ativa == "dash":
         fig_st.update_traces(textinfo="percent", textposition="outside", sort=False,
                              marker=dict(line=dict(color="#0B1220", width=2)))
         fig_st.add_annotation(text=f"<b>{fmt_int(total_os)}</b><br>OS", showarrow=False, font=dict(size=20, color="#F1F5F9"))
-        estilizar(fig_st, 420)
+        estilizar(fig_st, 320)
         fig_st.update_layout(legend=dict(orientation="h", y=-0.05, x=0.5, xanchor="center", yanchor="top"))
         mostrar(fig_st, key="dash_status")
 
@@ -3123,7 +3190,7 @@ if st.session_state.aba_ativa == "dash":
         fig_tp.update_traces(textinfo="percent", textposition="outside",
                              marker=dict(line=dict(color="#0B1220", width=2)))
         fig_tp.add_annotation(text=f"<b>{len(df_tp)}</b><br>tipos", showarrow=False, font=dict(size=18, color="#F1F5F9"))
-        estilizar(fig_tp, 420)
+        estilizar(fig_tp, 320)
         fig_tp.update_layout(legend=dict(orientation="h", y=-0.05, x=0.5, xanchor="center", yanchor="top"))
         mostrar(fig_tp, key="dash_tipo")
 
@@ -3150,7 +3217,7 @@ if st.session_state.aba_ativa == "dash":
             fig_ev.add_scatter(x=pct_m.index, y=pct_m.values, name="% concluído",
                                mode="lines+markers", line=dict(color=PALETA["azul"], width=3),
                                marker=dict(size=7), secondary_y=True)
-            estilizar(fig_ev, 360)
+            estilizar(fig_ev, 300)
             fig_ev.update_layout(barmode="stack")
             fig_ev.update_xaxes(tickformat="%m/%Y")
             fig_ev.update_yaxes(title_text="OS", secondary_y=False)
@@ -3169,7 +3236,7 @@ if st.session_state.aba_ativa == "dash":
             qtds = [int((cats == f).sum()) for f in faixas]
             fig_ag = go.Figure(go.Bar(x=faixas, y=qtds, text=qtds, textposition="outside",
                                       marker_color=["#34D399", "#FBBF24", "#FB923C", "#F87171"]))
-            estilizar(fig_ag, 360, legenda=False)
+            estilizar(fig_ag, 300, legenda=False)
             fig_ag.update_yaxes(showgrid=False, visible=False)
             fig_ag.update_traces(cliponaxis=False)
             mostrar(fig_ag, key="dash_aging")
@@ -3181,7 +3248,7 @@ if st.session_state.aba_ativa == "dash":
         agt = base_m.groupby(["MES_REF", col_tipo_servico]).size().reset_index(name="Qtd")
         fig_mt = px.bar(agt, x="MES_REF", y="Qtd", color=col_tipo_servico,
                         color_discrete_sequence=px.colors.qualitative.Set2)
-        estilizar(fig_mt, 320)
+        estilizar(fig_mt, 260)
         fig_mt.update_layout(barmode="stack")
         fig_mt.update_xaxes(tickformat="%m/%Y", title_text="")
         fig_mt.update_yaxes(title_text="OS")
@@ -3192,14 +3259,13 @@ if st.session_state.aba_ativa == "dash":
     # =================================================================
     secao("🏢 Onde estão os problemas")
     p1, p2 = st.columns(2)
-    col_dim = None
+    col_dim = dim_nome = None
 
     with p1:
         if dimensoes:
-            # Ranking fixo por tipo de falha; sem seletor para manter o dashboard enxuto.
-            dim_nome = "Tipo de falha" if "Tipo de falha" in dimensoes else next(iter(dimensoes))
+            dim_nome = next(iter(dimensoes))   # eixo fixo: Unidade (visão geral) ou Plano de manutenção
             col_dim = dimensoes[dim_nome]
-            titulo_grafico(f"Top 10 — {dim_nome}", "Clique numa barra para abrir o Diagrama de Pareto")
+            titulo_grafico(f"Top 10 — {dim_nome}", "Clique numa barra para abrir o Diagrama de Pareto (final do painel)")
             df_top = d[col_dim].dropna().astype(str).value_counts().head(10).reset_index()
             df_top.columns = ["Item", "Quantidade"]
             df_top["Rotulo"] = df_top["Item"].map(abreviar)
@@ -3208,7 +3274,7 @@ if st.session_state.aba_ativa == "dash":
                              color="Quantidade", color_continuous_scale=[[0, "#1E3A8A"], [1, "#60A5FA"]], text="Quantidade")
             fig_set.update_traces(textposition="outside", cliponaxis=False)
             fig_set.update_coloraxes(showscale=False)
-            estilizar(fig_set, 380, legenda=False)
+            estilizar(fig_set, 320, legenda=False)
             fig_set.update_yaxes(categoryorder="total ascending", title_text="")
             fig_set.update_xaxes(visible=False)
 
@@ -3221,11 +3287,6 @@ if st.session_state.aba_ativa == "dash":
             except Exception:
                 pass
 
-            opcoes = ["-- Ou selecione o item aqui --"] + sorted(d[col_dim].dropna().astype(str).unique())
-            if st.session_state.get("select_item_pareto_direto") not in opcoes:
-                st.session_state["select_item_pareto_direto"] = opcoes[0]
-            st.selectbox("📊 Seleção rápida para o Diagrama de Pareto:", options=opcoes,
-                         key="select_item_pareto_direto", on_change=_sel_pareto_cb)
         else:
             st.info("Sem dados para montar o ranking.")
 
@@ -3239,7 +3300,7 @@ if st.session_state.aba_ativa == "dash":
                              textfont=dict(size=13, color="#F8FAFC"),
                              marker=dict(cornerradius=4, line=dict(width=2, color="#0B1220")))
         fig_tm.update_coloraxes(showscale=False)
-        estilizar(fig_tm, 380, legenda=False)
+        estilizar(fig_tm, 320, legenda=False)
         fig_tm.update_layout(margin=dict(t=10, b=10, l=0, r=0))
         mostrar(fig_tm, key="dash_treemap")
 
@@ -3254,7 +3315,7 @@ if st.session_state.aba_ativa == "dash":
         if not ap.empty:
             fig_pr = px.bar(ap, x="PRIORIDADE", y="Qtd", color="STATUS_GRUPO", color_discrete_map=COR_STATUS,
                             category_orders={"PRIORIDADE": ["ALTA", "MEDIA", "MÉDIA", "BAIXA"]})
-            estilizar(fig_pr, 340)
+            estilizar(fig_pr, 280)
             fig_pr.update_layout(barmode="stack")
             fig_pr.update_xaxes(title_text="")
             fig_pr.update_yaxes(title_text="OS")
@@ -3263,7 +3324,7 @@ if st.session_state.aba_ativa == "dash":
             st.info("Sem prioridade registrada.")
     with q2:
         titulo_grafico("Tipo de falha (disciplina)", "Somente OS com tipo de falha informado")
-        barras_top(d["TIPO DE FALHA"], "dash_tipo_falha", PALETA["roxo"], n=8, altura=340)
+        barras_top(d["TIPO DE FALHA"], "dash_tipo_falha", PALETA["roxo"], n=8, altura=280)
 
     # =================================================================
     # 5) ANÁLISE DE FALHAS (SINTOMA / CAUSA / SOLUÇÃO)
@@ -3394,7 +3455,7 @@ if st.session_state.aba_ativa == "dash":
                 colorscale=[[0, "#16213A"], [1, "#3B82F6"]], texttemplate="%{z}",
                 textfont=dict(color="#F1F5F9"), xgap=2, ygap=2, showscale=False,
                 hovertemplate="%{y}<br>%{x}: %{z} OS<extra></extra>"))
-            estilizar(fig_hm, 360, legenda=False)
+            estilizar(fig_hm, 300, legenda=False)
             fig_hm.update_yaxes(showgrid=False)
             mostrar(fig_hm, key="dash_heatmap")
         else:
@@ -3408,7 +3469,7 @@ if st.session_state.aba_ativa == "dash":
             tm["Texto"] = tm["TEMPO_DIAS"].apply(lambda x: f"{x:.1f} d".replace(".", ","))
             fig_tm2 = px.bar(tm, x="TEMPO_DIAS", y="CATEGORIA_NLP", orientation="h", text="Texto")
             fig_tm2.update_traces(marker_color=PALETA["teal"], textposition="outside", cliponaxis=False)
-            estilizar(fig_tm2, 360, legenda=False)
+            estilizar(fig_tm2, 300, legenda=False)
             fig_tm2.update_yaxes(categoryorder="total ascending", title_text="")
             fig_tm2.update_xaxes(visible=False)
             mostrar(fig_tm2, key="dash_tempo_cat")
@@ -3418,40 +3479,58 @@ if st.session_state.aba_ativa == "dash":
     # =================================================================
     # 8) DIAGRAMA DE PARETO (abre ao clicar no ranking)
     # =================================================================
-    item_ativo = st.session_state.get("item_pareto_ativo")
-    if item_ativo and col_dim:
-        secao(f"📊 Diagrama de Pareto de falhas — {abreviar(item_ativo, 80)}")
-        pc1, pc2 = st.columns([1, 3])
-        with pc1:
-            st.button("❌ Fechar Pareto", key="btn_fechar_pareto", on_click=_fechar_pareto_cb)
-        with pc2:
-            eixos = {"Categoria (NLP)": "CATEGORIA_NLP", "Sintoma": "SINTOMA", "Causa do defeito": "CAUSA DO DEFEITO",
-                     "Solução": "SOLUÇÃO DO DEFEITO", "Observação de abertura": coluna_comentario}
-            eixo_nome = st.selectbox("Eixo de falhas do Pareto", list(eixos), key="eixo_pareto")
+    secao("📊 Diagrama de Pareto de falhas")
+    if col_dim:
+        opcoes = ["-- Ou selecione o item aqui --"] + sorted(d[col_dim].dropna().astype(str).unique())
+        item_ativo = st.session_state.get("item_pareto_ativo")
+        if item_ativo and item_ativo not in opcoes[1:]:
+            item_ativo = st.session_state["item_pareto_ativo"] = None
+        if item_ativo:   # mantém a caixa sincronizada com o clique feito no ranking
+            st.session_state["select_item_pareto_direto"] = item_ativo
+        elif st.session_state.get("select_item_pareto_direto") not in opcoes:
+            st.session_state["select_item_pareto_direto"] = opcoes[0]
+
+        eixos = {"Categoria (NLP)": "CATEGORIA_NLP", "Sintoma": "SINTOMA", "Causa do defeito": "CAUSA DO DEFEITO",
+                 "Solução": "SOLUÇÃO DO DEFEITO", "Observação de abertura": coluna_comentario}
+        pq1, pq2, pq3 = st.columns([3, 2, 1])
+        with pq1:
+            st.selectbox(f"Seleção rápida para o Diagrama de Pareto ({dim_nome})", options=opcoes,
+                         key="select_item_pareto_direto", on_change=_sel_pareto_cb)
+        with pq2:
+            eixo_nome = st.selectbox("Eixo de falhas do Pareto", list(eixos), key="eixo_pareto",
+                                     disabled=not item_ativo)
+        with pq3:
+            st.markdown("<div style='height:1.65rem'></div>", unsafe_allow_html=True)
+            st.button("❌ Fechar", key="btn_fechar_pareto", on_click=_fechar_pareto_cb,
+                      disabled=not item_ativo, use_container_width=True)
         col_falha = eixos[eixo_nome]
 
-        base_p = d[d[col_dim].astype(str) == str(item_ativo)]
-        serie_f = base_p[col_falha].dropna().astype(str).str.replace(r"\s+", " ", regex=True).str.slice(0, 60)
-        if not serie_f.empty:
-            dp = serie_f.value_counts().head(15).reset_index()
-            dp.columns = ["Falha", "Quantidade"]
-            dp["Acum"] = dp["Quantidade"].cumsum() / dp["Quantidade"].sum() * 100
-
-            fig_p = make_subplots(specs=[[{"secondary_y": True}]])
-            fig_p.add_bar(x=dp["Falha"], y=dp["Quantidade"], name="Ocorrências",
-                          marker_color=PALETA["azul"], text=dp["Quantidade"], textposition="outside",
-                          secondary_y=False)
-            fig_p.add_scatter(x=dp["Falha"], y=dp["Acum"], name="Acumulado %", mode="lines+markers",
-                              line=dict(color=PALETA["vermelho"], width=3), secondary_y=True)
-            fig_p.add_hline(y=80, line_dash="dash", line_color="#94A3B8",
-                            annotation_text="80%", secondary_y=True)
-            estilizar(fig_p, 420)
-            fig_p.update_xaxes(tickangle=-35)
-            fig_p.update_yaxes(title_text="Ocorrências", secondary_y=False)
-            fig_p.update_yaxes(range=[0, 105], ticksuffix="%", showgrid=False, secondary_y=True)
-            mostrar(fig_p, key="dash_pareto")
+        if not item_ativo:
+            st.caption("Clique numa barra do ranking Top 10 ou escolha um item na seleção rápida para abrir o Pareto.")
         else:
-            st.warning(f"Não há dados de '{eixo_nome}' para '{abreviar(item_ativo, 60)}'. Tente outro eixo de falhas.")
+            titulo_grafico(f"Pareto — {abreviar(item_ativo, 80)}", f"Ocorrências por {eixo_nome.lower()} · linha = % acumulado")
+            base_p = d[d[col_dim].astype(str) == str(item_ativo)]
+            serie_f = base_p[col_falha].dropna().astype(str).str.replace(r"\s+", " ", regex=True).str.slice(0, 60)
+            if not serie_f.empty:
+                dp = serie_f.value_counts().head(15).reset_index()
+                dp.columns = ["Falha", "Quantidade"]
+                dp["Acum"] = dp["Quantidade"].cumsum() / dp["Quantidade"].sum() * 100
+
+                fig_p = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_p.add_bar(x=dp["Falha"], y=dp["Quantidade"], name="Ocorrências",
+                              marker_color=PALETA["azul"], text=dp["Quantidade"], textposition="outside",
+                              secondary_y=False)
+                fig_p.add_scatter(x=dp["Falha"], y=dp["Acum"], name="Acumulado %", mode="lines+markers",
+                                  line=dict(color=PALETA["vermelho"], width=3), secondary_y=True)
+                fig_p.add_hline(y=80, line_dash="dash", line_color="#94A3B8",
+                                annotation_text="80%", secondary_y=True)
+                estilizar(fig_p, 360)
+                fig_p.update_xaxes(tickangle=-35)
+                fig_p.update_yaxes(title_text="Ocorrências", secondary_y=False)
+                fig_p.update_yaxes(range=[0, 105], ticksuffix="%", showgrid=False, secondary_y=True)
+                mostrar(fig_p, key="dash_pareto")
+            else:
+                st.warning(f"Não há dados de '{eixo_nome}' para '{abreviar(item_ativo, 60)}'. Tente outro eixo de falhas.")
 
     # =================================================================
     # 9) DETALHAMENTO
