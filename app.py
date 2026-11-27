@@ -2161,8 +2161,8 @@ def desenhar_navegacao():
     itens = [
         ("dash", "📊 Dashboard Geral", True),
         ("unidades", "🏢 Todas as Unidades", True),
-       # ("busca", "🔍 Pesquisa & Relatórios", False),
-       # ("nlp", "🏷️ Classificação (NLP)", True),
+        ("busca", "🔍 Pesquisa & Relatórios", False),
+        ("nlp", "🏷️ Classificação (NLP)", True),
         ("chat", "💬 Chat Inteligente", True),
     ]
     with st.container(key="nav_abas"):
@@ -2998,6 +2998,24 @@ def barras_top(serie, titulo_key, cor, n=8, altura=320, texto_fn=None):
 # CONTEÚDO DE CADA SEÇÃO
 # ==========================================
 if st.session_state.aba_ativa == "dash":
+    # ---------- Botão: OS previstas para hoje (execução prevista = data de hoje) ----------
+    _hoje_dia = pd.Timestamp.today().normalize()
+    _mask_hoje = df_filtrado_dashboard["EXEC. PREVISTA"].dt.normalize() == _hoje_dia
+    _n_hoje = int(_mask_hoje.sum())
+    _ativo_hoje = st.session_state.get("so_previstas_hoje", False)
+
+    def _alternar_previstas_hoje():
+        st.session_state["so_previstas_hoje"] = not st.session_state.get("so_previstas_hoje", False)
+
+    _b1, _b2 = st.columns([1, 3], vertical_alignment="center")
+    _b1.button(f"📅 Previstas para hoje ({_n_hoje})" if not _ativo_hoje else f"✖ Limpar filtro · hoje ({_n_hoje})",
+               key="btn_previstas_hoje", on_click=_alternar_previstas_hoje, use_container_width=True,
+               type="primary" if _ativo_hoje else "secondary",
+               help="Mostra só as OS com execução prevista para hoje, respeitando os demais filtros.")
+    if _ativo_hoje:
+        _b2.caption(f"Filtrando OS com execução prevista em {_hoje_dia:%d/%m/%Y}.")
+        df_filtrado_dashboard = df_filtrado_dashboard[_mask_hoje].copy()
+
     d = df_filtrado_dashboard
     total_os = len(d)
 
@@ -3010,7 +3028,8 @@ if st.session_state.aba_ativa == "dash":
     ap_d = ap_perm[ap_perm["ID"].isin(d["ID"])] if TEM_MO else None   # apontamentos das OS filtradas
     if TEM_MO and manut_escolhidos:
         ap_d = ap_d[ap_d["MANUTENTOR"].isin(manut_escolhidos)]   # com filtro de manutentor, só os apontamentos dele(s)
-    _filtros_ativos = ([f"Manutentor: {', '.join(manut_escolhidos)}"] if manut_escolhidos else []) + \
+    _filtros_ativos = ([f"Previstas para hoje ({_hoje_dia:%d/%m/%Y})"] if _ativo_hoje else []) + \
+                      ([f"Manutentor: {', '.join(manut_escolhidos)}"] if manut_escolhidos else []) + \
                       ([f"Solicitante: {', '.join(solic_escolhidos)}"] if solic_escolhidos else [])
     filtros_txt = (" · " + " · ".join(_esc(t) for t in _filtros_ativos)) if _filtros_ativos else ""
 
@@ -3692,8 +3711,8 @@ elif st.session_state.aba_ativa == "chat":
 
     # ---- Histórico da conversa ----
     st.markdown("---")
-   # if not st.session_state.mensagens_chat:
-       # st.info("Faça sua primeira pergunta acima 👆")
+    if not st.session_state.mensagens_chat:
+        st.info("Faça sua primeira pergunta acima 👆")
     for msg in st.session_state.mensagens_chat:
         with st.chat_message(msg["role"]):
             if msg.get("busca"):
