@@ -2853,7 +2853,6 @@ def desenhar_navegacao():
     if "aba_ativa" not in st.session_state:
         st.session_state.aba_ativa = "dash"
     
-    # Garante que não fique preso numa aba oculta caso o navegador mantenha o estado
     if st.session_state.aba_ativa in ("busca", "nlp"):
         st.session_state.aba_ativa = "dash"
         
@@ -2879,7 +2878,6 @@ def desenhar_navegacao():
                         if "relatorio_gerado" in st.session_state:
                             del st.session_state.relatorio_gerado
                     st.rerun()
-
 # ==========================================
 # FILTROS DO DASHBOARD
 # ==========================================
