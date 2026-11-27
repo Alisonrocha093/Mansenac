@@ -2161,8 +2161,8 @@ def desenhar_navegacao():
     itens = [
         ("dash", "📊 Dashboard Geral", True),
         ("unidades", "🏢 Todas as Unidades", True),
-        ("busca", "🔍 Pesquisa & Relatórios", False),
-        ("nlp", "🏷️ Classificação (NLP)", True),
+       # ("busca", "🔍 Pesquisa & Relatórios", False),
+       # ("nlp", "🏷️ Classificação (NLP)", True),
         ("chat", "💬 Chat Inteligente", True),
     ]
     with st.container(key="nav_abas"):
