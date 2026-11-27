@@ -2846,20 +2846,39 @@ coluna_comentario = "OBSERVAÇÃO ABERTURA"
 col_tipo_servico = "TIPO DE MANUTENÇÃO"
 
 # --- Aba "Todas as Unidades": independe da unidade selecionada na barra lateral ---
-if st.session_state.get("aba_ativa") == "unidades":
-    desenhar_navegacao()
-    st.markdown("---")
-    renderizar_painel_unidades(base_perm, unidades_ok)
-    st.stop()
+# ==========================================
+# NAVEGAÇÃO ENTRE ABAS
+# ==========================================
+def desenhar_navegacao():
+    if "aba_ativa" not in st.session_state:
+        st.session_state.aba_ativa = "dash"
+    
+    # Garante que não fique preso numa aba oculta caso o navegador mantenha o estado
+    if st.session_state.aba_ativa in ("busca", "nlp"):
+        st.session_state.aba_ativa = "dash"
+        
+    ativa = st.session_state.aba_ativa
 
-df = (base_perm if unidade_escolhida == VISAO_GERAL else base_perm[base_perm["UNIDADE"] == unidade_escolhida]).copy()
-if st.session_state.get("_unidade_ant") != unidade_escolhida:
-    st.session_state["_unidade_ant"] = unidade_escolhida
-    st.session_state["item_pareto_ativo"] = None
-    st.session_state["select_item_pareto_direto"] = "-- Ou selecione o item aqui --"
-if df.empty:
-    st.info("📂 Nenhuma OS encontrada para a unidade selecionada.")
-    st.stop()
+    # (chave, rótulo, limpa pesquisa/relatório ao entrar?)
+    itens = [
+        ("dash", "📊 Dashboard Geral", True),
+        ("unidades", "🏢 Todas as Unidades", True),
+        # ("busca", "🔍 Pesquisa & Relatórios", False),
+        # ("nlp", "🏷️ Classificação (NLP)", True),
+        ("chat", "💬 Chat Inteligente", True),
+    ]
+    with st.container(key="nav_abas"):
+        colunas = st.columns(len(itens))
+        for col, (chave, rotulo, limpar) in zip(colunas, itens):
+            with col:
+                if st.button(rotulo, key=f"nav_{chave}", use_container_width=True,
+                             type="primary" if ativa == chave else "secondary"):
+                    st.session_state.aba_ativa = chave
+                    if limpar:
+                        st.session_state.termo_pesquisa = ""
+                        if "relatorio_gerado" in st.session_state:
+                            del st.session_state.relatorio_gerado
+                    st.rerun()
 
 # ==========================================
 # FILTROS DO DASHBOARD
