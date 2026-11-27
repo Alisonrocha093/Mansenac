@@ -2022,6 +2022,34 @@ def _manutentores_de(d):
     return nomes
 
 
+def solicitante_efetivo(d):
+    """Solicitante de cada OS: coluna da OS; se vazia, cai para o solicitante da SS vinculada."""
+    s = d["SOLICITANTE"] if "SOLICITANTE" in d.columns else pd.Series(np.nan, index=d.index)
+    if "SS_SOLICITANTE" in d.columns:
+        s = s.fillna(d["SS_SOLICITANTE"])
+    return s
+
+
+def opcoes_manutentores(d):
+    return sorted(_manutentores_de(d))
+
+
+def opcoes_solicitantes(d):
+    return sorted(solicitante_efetivo(d).dropna().astype(str).unique())
+
+
+def filtrar_manut_solic(d, manutentores=None, solicitantes=None):
+    """Filtra as OS por manutentor (basta UM dos selecionados ter apontado na OS) e/ou solicitante.
+    Listas vazias = sem filtro."""
+    if manutentores and "MO_MANUTENTORES" in d.columns:
+        alvo = set(manutentores)
+        mask = d["MO_MANUTENTORES"].fillna("").map(lambda s: bool(alvo & {x for x in str(s).split("; ") if x}))
+        d = d[mask]
+    if solicitantes:
+        d = d[solicitante_efetivo(d).isin(set(solicitantes))]
+    return d.copy()
+
+
 def resumo_mo(d):
     """Indicadores de mão de obra de um conjunto de OS (já agregadas por OS)."""
     com = d[d["MO_APONTAMENTOS"] > 0]
@@ -2124,11 +2152,14 @@ META_CONFORMIDADE = 85
 LIMITE_ATENCAO = 60
 CSS_PAINEL = """
 <style>
+/* Cartão de unidade: altura mínima fixa + rodapé colado embaixo → todos os cards da linha ficam alinhados */
 .un-card { background: var(--surface); border: 1px solid var(--border); border-top: 4px solid #60A5FA;
-    border-radius: 12px; padding: 14px 16px; margin-bottom: 6px; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+    border-radius: 14px; padding: 14px 16px 12px; margin-bottom: 6px; box-shadow: 0 2px 8px rgba(0,0,0,.35);
+    min-height: 23rem; display: flex; flex-direction: column; box-sizing: border-box; }
 .un-card:hover { background: var(--surface-2); }
-.un-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-.un-name { font-weight: 700; font-size: 1rem; color: #F1F5F9; line-height: 1.25; }
+.un-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; min-height: 2.5rem; }
+.un-name { font-weight: 700; font-size: .98rem; color: #F1F5F9; line-height: 1.25;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .un-badge { font-size: .68rem; font-weight: 700; border: 1px solid; border-radius: 999px;
     padding: 2px 10px; white-space: nowrap; }
 .un-conf { font-size: 2rem; font-weight: 800; line-height: 1.1; margin-top: 8px; }
@@ -2136,21 +2167,31 @@ CSS_PAINEL = """
     text-transform: uppercase; margin-left: 6px; }
 .un-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: #1F2A44; margin: 8px 0 12px; }
 .un-bar span { display: block; height: 100%; }
-.un-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.un-ml { font-size: .66rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
-.un-mv { font-size: 1.05rem; font-weight: 700; color: var(--text); }
-.un-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);
-    font-size: .78rem; color: var(--muted); line-height: 1.6; }
+.un-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.un-tile { background: rgba(255,255,255,.035); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; min-width: 0; }
+.un-ml { font-size: .62rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.un-mv { font-size: 1rem; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.un-foot { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border);
+    font-size: .76rem; color: var(--muted); line-height: 1.55; }
+.un-foot div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .un-foot b { color: var(--text-2); }
-.un-empty { margin-top: 10px; font-size: .82rem; color: var(--muted); min-height: 9.5rem; }
+.un-grid + .un-foot { margin-top: 12px; }
+.un-empty { margin: 10px 0 0; font-size: .82rem; color: var(--muted); flex: 1; }
 /* Card inteiro clicável (o clique é ligado por JS abaixo; sem JS, o botão "Abrir dashboard" continua visível) */
-[class*="st-key-cardun_"] { gap: 0 !important; cursor: pointer; }
+[class*="st-key-cardun_"] { gap: 0 !important; cursor: pointer; margin-bottom: 14px; }
 [class*="st-key-cardun_"]:hover .un-card { background: var(--surface-2); border-color: var(--accent);
     box-shadow: 0 8px 20px rgba(0,0,0,.5); }
 body.cards-js [class*="st-key-cardun_"] [data-testid="stElementContainer"]:has(button),
 body.cards-js [class*="st-key-cardun_"] .element-container:has(button) { display: none !important; }
 .un-legenda { display: flex; flex-wrap: wrap; gap: 14px; font-size: .8rem; color: var(--muted); margin: 4px 0 12px; }
 .un-legenda i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; }
+/* Cabeçalho de grupo (quando "Agrupar por situação" está ligado) */
+.un-grupo { display: flex; align-items: center; gap: 10px; margin: 18px 0 10px; padding-bottom: 6px;
+    border-bottom: 1px solid var(--border); font-weight: 700; color: #F1F5F9; font-size: 1rem; }
+.un-grupo i { width: 12px; height: 12px; border-radius: 4px; display: inline-block; }
+.un-grupo .n { font-size: .75rem; font-weight: 700; color: var(--muted); background: var(--surface-2);
+    border: 1px solid var(--border); border-radius: 999px; padding: 1px 10px; }
 </style>
 """
 def _situacao(total, conf):
@@ -2200,9 +2241,9 @@ def _metricas_unidade(d):
 def _card_unidade_html(nome, m, erro=""):
     if m["total"] == 0:
         return (f'<div class="un-card" style="border-top-color:{m["cor"]};">'
-                f'<div class="un-head"><span class="un-name">{_esc(nome)}</span>'
+                f'<div class="un-head"><span class="un-name" title="{_esc(nome)}">{_esc(nome)}</span>'
                 f'<span class="un-badge" style="color:{m["cor"]};">{m["sit"]}</span></div>'
-                f'<div class="un-empty">Nenhuma OS encontrada para o período selecionado.</div></div>')
+                f'<div class="un-empty">Nenhuma OS encontrada para o período/filtros selecionados.</div></div>')
 
     total = m["total"]
     segmentos = "".join(
@@ -2216,22 +2257,25 @@ def _card_unidade_html(nome, m, erro=""):
         ("Total OS", _fmt_int(total)), ("Concluídas", _fmt_int(m["conc"])), ("Backlog", _fmt_int(m["pend"])),
         ("Pend. > 30 d", _fmt_int(m["pend30"])), ("Tempo médio", tempo_txt), ultimo,
     ]
-    grade = "".join(f'<div><div class="un-ml">{t}</div><div class="un-mv">{v}</div></div>' for t, v in metricas)
+    grade = "".join(f'<div class="un-tile"><div class="un-ml">{t}</div><div class="un-mv">{v}</div></div>'
+                    for t, v in metricas)
 
     setor = f'{_esc(str(m["setor"][0]))} ({m["setor"][1]})' if m["setor"] else "—"
     tipo = f'{_esc(str(m["tipo"][0]))} ({m["tipo"][1]})' if m["tipo"] else "—"
     ultima = f"{m['ultima']:%d/%m/%Y}" if pd.notna(m["ultima"]) else "—"
-    linha_mo = (f"<br>👷 Mão de obra: <b>{_fmt_horas(m['horas'])}</b> · {m['manut']} manutentor(es)"
-                if TEM_MO else "")
+    linhas_foot = [f'<div title="Categoria líder">🏷️ Categoria líder: <b>{setor}</b></div>',
+                   f'<div title="Tipo líder">🛠️ Tipo líder: <b>{tipo}</b></div>',
+                   f'<div>📅 Última OS aberta: <b>{ultima}</b></div>']
+    if TEM_MO:
+        linhas_foot.append(f'<div>👷 Mão de obra: <b>{_fmt_horas(m["horas"])}</b> · {m["manut"]} manutentor(es)</div>')
 
     return (f'<div class="un-card" style="border-top-color:{m["cor"]};">'
-            f'<div class="un-head"><span class="un-name">{_esc(nome)}</span>'
+            f'<div class="un-head"><span class="un-name" title="{_esc(nome)}">{_esc(nome)}</span>'
             f'<span class="un-badge" style="color:{m["cor"]};">{m["sit"]}</span></div>'
             f'<div class="un-conf" style="color:{m["cor"]};">{_fmt_pct(m["conf"])}<small>conformidade</small></div>'
             f'<div class="un-bar">{segmentos}</div>'
             f'<div class="un-grid">{grade}</div>'
-            f'<div class="un-foot">🏷️ Categoria líder: <b>{setor}</b><br>'
-            f'🛠️ Tipo líder: <b>{tipo}</b><br>📅 Última OS aberta: <b>{ultima}</b>{linha_mo}</div></div>')
+            f'<div class="un-foot">{"".join(linhas_foot)}</div></div>')
 
 
 def _abrir_unidade(nome):
@@ -2276,10 +2320,31 @@ def renderizar_painel_unidades(base_perm, unidades):
             preparar_base.clear()
             st.rerun()
 
+    # 2ª linha: filtros por manutentor / solicitante + disposição dos cards
+    f1, f2, f3, f4 = st.columns([1.7, 1.7, 1.1, 1.1])
+    with f1:
+        opc_manut = opcoes_manutentores(base_perm) if TEM_MO else []
+        sel_manut = st.multiselect("Manutentor", opc_manut, key="painel_f_manut", placeholder="Todos",
+                                   disabled=not opc_manut)
+    with f2:
+        opc_solic = opcoes_solicitantes(base_perm)
+        sel_solic = st.multiselect("Solicitante", opc_solic, key="painel_f_solic", placeholder="Todos",
+                                   disabled=not opc_solic)
+    with f3:
+        por_linha = int(st.radio("Cards por linha", [2, 3, 4], index=1, horizontal=True, key="painel_por_linha"))
+    with f4:
+        st.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
+        agrupar = st.checkbox("Agrupar por situação", value=False, key="painel_agrupar")
+
     df_p = base_perm
     if data_ini is not None:
         dt = df_p["ABERTO EM"].dt.date
         df_p = df_p[(dt >= data_ini) & (dt <= data_fim)]
+    df_p = filtrar_manut_solic(df_p, sel_manut, sel_solic)
+    if sel_manut or sel_solic:
+        partes = ([f"manutentor: {', '.join(sel_manut)}"] if sel_manut else []) + \
+                 ([f"solicitante: {', '.join(sel_solic)}"] if sel_solic else [])
+        st.caption("🎯 Filtros ativos → " + " · ".join(partes) + f" · {_fmt_int(len(df_p))} OS")
 
     # ---------- Métricas por unidade ----------
     registros = []
@@ -2377,15 +2442,30 @@ def renderizar_painel_unidades(base_perm, unidades):
 
     if not registros:
         st.info("Nenhuma unidade corresponde ao filtro de situação selecionado.")
-    for i in range(0, len(registros), 3):
-        cols = st.columns(3)
-        for j, r in enumerate(registros[i:i + 3]):
-            with cols[j]:
-                with st.container(key=f"cardun_{i + j}"):
-                    st.markdown(_card_unidade_html(r["nome"], r["m"], r["erro"]), unsafe_allow_html=True)
-                    st.button("Abrir dashboard", key=f"abrir_{i + j}", use_container_width=True,
-                              help=f"Abrir o dashboard de {r['nome']}",
-                              on_click=_abrir_unidade, args=(r["nome"],))
+    def _desenhar_cards(lista, offset):
+        for i in range(0, len(lista), por_linha):
+            cols = st.columns(por_linha)
+            for j, r in enumerate(lista[i:i + por_linha]):
+                n = offset + i + j
+                with cols[j]:
+                    with st.container(key=f"cardun_{n}"):
+                        st.markdown(_card_unidade_html(r["nome"], r["m"], r["erro"]), unsafe_allow_html=True)
+                        st.button("Abrir dashboard", key=f"abrir_{n}", use_container_width=True,
+                                  help=f"Abrir o dashboard de {r['nome']}",
+                                  on_click=_abrir_unidade, args=(r["nome"],))
+
+    if agrupar:
+        deslocamento = 0
+        for sit in ["Crítico", "Atenção", "Dentro da meta", "Sem OS no período"]:
+            grupo = [r for r in registros if r["m"]["sit"] == sit]
+            if not grupo:
+                continue
+            st.markdown(f'<div class="un-grupo"><i style="background:{grupo[0]["m"]["cor"]};"></i>{sit}'
+                        f'<span class="n">{len(grupo)} unidade(s)</span></div>', unsafe_allow_html=True)
+            _desenhar_cards(grupo, deslocamento)
+            deslocamento += len(grupo)
+    else:
+        _desenhar_cards(registros, 0)
 
     # ---------- Clique em qualquer ponto do card ----------
     # O botão de cada card fica oculto; um clique em qualquer lugar do card aciona esse botão.
@@ -2813,6 +2893,19 @@ prio_escolhida = st.sidebar.selectbox("Filtrar por Prioridade", lista_prio)
 if prio_escolhida != "Todas":
     df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard["PRIORIDADE"] == prio_escolhida]
 
+# 👷 Manutentor (a OS entra se qualquer um dos selecionados apontou nela) e 🙋 Solicitante (vazio = todos)
+manut_escolhidos, solic_escolhidos = [], []
+if TEM_MO:
+    _opc_manut = opcoes_manutentores(df)
+    if _opc_manut:
+        manut_escolhidos = st.sidebar.multiselect("Filtrar por Manutentor", _opc_manut,
+                                                  key=f"f_manut_{unidade_escolhida}", placeholder="Todos")
+_opc_solic = opcoes_solicitantes(df)
+if _opc_solic:
+    solic_escolhidos = st.sidebar.multiselect("Filtrar por Solicitante", _opc_solic,
+                                              key=f"f_solic_{unidade_escolhida}", placeholder="Todos")
+df_filtrado_dashboard = filtrar_manut_solic(df_filtrado_dashboard, manut_escolhidos, solic_escolhidos)
+
 # 📅 Período
 st.sidebar.markdown("---")
 st.sidebar.markdown("### 📅 Filtrar por Período")
@@ -2921,6 +3014,11 @@ if st.session_state.aba_ativa == "dash":
     hoje = pd.Timestamp.today().normalize()
     fmt_int = _fmt_int
     ap_d = ap_perm[ap_perm["ID"].isin(d["ID"])] if TEM_MO else None   # apontamentos das OS filtradas
+    if TEM_MO and manut_escolhidos:
+        ap_d = ap_d[ap_d["MANUTENTOR"].isin(manut_escolhidos)]   # com filtro de manutentor, só os apontamentos dele(s)
+    _filtros_ativos = ([f"Manutentor: {', '.join(manut_escolhidos)}"] if manut_escolhidos else []) + \
+                      ([f"Solicitante: {', '.join(solic_escolhidos)}"] if solic_escolhidos else [])
+    filtros_txt = (" · " + " · ".join(_esc(t) for t in _filtros_ativos)) if _filtros_ativos else ""
 
     # ---------- Faixa executiva ----------
     if d["ABERTO EM"].notna().any():
@@ -2930,7 +3028,7 @@ if st.session_state.aba_ativa == "dash":
     st.markdown(
         f'<div class="hero"><div>'
         f'<div class="hero-title">Painel Executivo da Manutenção</div>'
-        f'<div class="hero-sub">{_esc(unidade_escolhida)} · Abertura: {periodo_txt}</div></div>'
+        f'<div class="hero-sub">{_esc(unidade_escolhida)} · Abertura: {periodo_txt}{filtros_txt}</div></div>'
         f'<div class="hero-badge">{fmt_int(total_os)} OS no período</div></div>',
         unsafe_allow_html=True)
 
@@ -3257,6 +3355,9 @@ if st.session_state.aba_ativa == "dash":
     # =================================================================
     if TEM_MO:
         secao("👷 Mão de obra")
+        if manut_escolhidos:
+            st.caption("🎯 Filtro de manutentor ativo: os gráficos e tabelas abaixo mostram só os apontamentos de "
+                       f"{', '.join(manut_escolhidos)}; os KPIs de horas das OS somam todos os manutentores que atuaram nelas.")
         if ap_d is None or ap_d.empty or ap_d["HORAS"].sum() == 0:
             st.info("Nenhum apontamento de mão de obra para as OS e filtros selecionados.")
         else:
