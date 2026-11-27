@@ -3034,57 +3034,6 @@ if st.session_state.aba_ativa == "dash":
     filtros_txt = (" · " + " · ".join(_esc(t) for t in _filtros_ativos)) if _filtros_ativos else ""
 
 
-
-
-       secao("📋 Detalhamento das OS")
-    with st.expander("Abrir tabela detalhada", expanded=False):
-        visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Pendentes / Abertas", "Canceladas"]
-        if TEM_CUSTO:
-            visoes.append("Custos (comparativo)")
-        if TEM_MO:
-            visoes += ["Mão de obra (horas por OS)", "Concluídas sem mão de obra"]
-        visao = st.radio("Visão", visoes, horizontal=True, key="visao_detalhe")
-        base_det = d
-        cols_sel = _colunas_exibicao(d)
-        if visao.startswith("Corretivas"):
-            base_det = d[d[col_tipo_servico].str.contains("CORRETIVA", na=False)]
-            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "TIPO DE FALHA", "SINTOMA", "CAUSA DO DEFEITO",
-                        "SOLUÇÃO DO DEFEITO", coluna_comentario]
-        elif visao == "Atrasadas":
-            base_det = d[d["ATRASADA"]].sort_values("DIAS_ATRASO", ascending=False)
-            cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "EXEC. PREVISTA", "DIAS_ATRASO",
-                        col_tipo_servico, "PLANO DE MANUTENÇÃO", coluna_comentario]
-        elif visao == "Pendentes / Abertas":
-            base_det = d[d["STATUS_GRUPO"] == "Pendentes / Abertas"].sort_values("ABERTO EM")
-            cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "ABERTO EM", "IDADE_DIAS", "EXEC. PREVISTA",
-                        col_tipo_servico, coluna_comentario]
-        elif visao == "Canceladas":
-            base_det = d[d["STATUS_GRUPO"] == "Canceladas"]
-            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "CANCELADO EM", col_tipo_servico, "SOLICITANTE", coluna_comentario]
-        elif visao.startswith("Custos"):
-            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "CUSTO_MAT", "CUSTO_MOE", "CUSTO_TOT"]
-        elif visao.startswith("Mão de obra"):
-            base_det = d[d["MO_APONTAMENTOS"] > 0].sort_values("MO_HORAS", ascending=False)
-            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "FINALIZAÇÃO", "STATUS", col_tipo_servico,
-                        "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES", "MO_HORAS", "MO_MANUTENTORES"]
-        elif visao.startswith("Concluídas sem"):
-            base_det = d[(d["STATUS_GRUPO"] == "Concluídas") & (d["MO_APONTAMENTOS"] == 0)].sort_values(
-                "FINALIZAÇÃO", ascending=False)
-            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "FINALIZAÇÃO", "STATUS", col_tipo_servico,
-                        "PLANO DE MANUTENÇÃO", coluna_comentario]
-        cols_sel = [c for c in cols_sel if c in base_det.columns]
-        st.caption(f"{len(base_det):,} OS".replace(",", "."))
-        exib = base_det[cols_sel].copy()
-        if "MO_HORAS" in exib.columns:
-            exib["MO_HORAS"] = exib["MO_HORAS"].round(2)
-        st.dataframe(exib, use_container_width=True, hide_index=True)
-        st.download_button("⬇️ Baixar OS filtradas (CSV no mesmo formato da base)",
-                           exportar_formato_csv(base_det), file_name="OrdemServico_filtrado.csv",
-                           mime="text/csv", key="dash_download")
-
-  
-
-  
     # ---------- Faixa executiva ----------
     if d["ABERTO EM"].notna().any():
         periodo_txt = f"{d['ABERTO EM'].min():%d/%m/%Y} a {d['ABERTO EM'].max():%d/%m/%Y}"
@@ -3544,6 +3493,51 @@ if st.session_state.aba_ativa == "dash":
     # =================================================================
     # 9) DETALHAMENTO
     # =================================================================
+ secao("📋 Detalhamento das OS")
+    with st.expander("Abrir tabela detalhada", expanded=False):
+        visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Pendentes / Abertas", "Canceladas"]
+        if TEM_CUSTO:
+            visoes.append("Custos (comparativo)")
+        if TEM_MO:
+            visoes += ["Mão de obra (horas por OS)", "Concluídas sem mão de obra"]
+        visao = st.radio("Visão", visoes, horizontal=True, key="visao_detalhe")
+        base_det = d
+        cols_sel = _colunas_exibicao(d)
+        if visao.startswith("Corretivas"):
+            base_det = d[d[col_tipo_servico].str.contains("CORRETIVA", na=False)]
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "TIPO DE FALHA", "SINTOMA", "CAUSA DO DEFEITO",
+                        "SOLUÇÃO DO DEFEITO", coluna_comentario]
+        elif visao == "Atrasadas":
+            base_det = d[d["ATRASADA"]].sort_values("DIAS_ATRASO", ascending=False)
+            cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "EXEC. PREVISTA", "DIAS_ATRASO",
+                        col_tipo_servico, "PLANO DE MANUTENÇÃO", coluna_comentario]
+        elif visao == "Pendentes / Abertas":
+            base_det = d[d["STATUS_GRUPO"] == "Pendentes / Abertas"].sort_values("ABERTO EM")
+            cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "ABERTO EM", "IDADE_DIAS", "EXEC. PREVISTA",
+                        col_tipo_servico, coluna_comentario]
+        elif visao == "Canceladas":
+            base_det = d[d["STATUS_GRUPO"] == "Canceladas"]
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "CANCELADO EM", col_tipo_servico, "SOLICITANTE", coluna_comentario]
+        elif visao.startswith("Custos"):
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "CUSTO_MAT", "CUSTO_MOE", "CUSTO_TOT"]
+        elif visao.startswith("Mão de obra"):
+            base_det = d[d["MO_APONTAMENTOS"] > 0].sort_values("MO_HORAS", ascending=False)
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "FINALIZAÇÃO", "STATUS", col_tipo_servico,
+                        "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES", "MO_HORAS", "MO_MANUTENTORES"]
+        elif visao.startswith("Concluídas sem"):
+            base_det = d[(d["STATUS_GRUPO"] == "Concluídas") & (d["MO_APONTAMENTOS"] == 0)].sort_values(
+                "FINALIZAÇÃO", ascending=False)
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "FINALIZAÇÃO", "STATUS", col_tipo_servico,
+                        "PLANO DE MANUTENÇÃO", coluna_comentario]
+        cols_sel = [c for c in cols_sel if c in base_det.columns]
+        st.caption(f"{len(base_det):,} OS".replace(",", "."))
+        exib = base_det[cols_sel].copy()
+        if "MO_HORAS" in exib.columns:
+            exib["MO_HORAS"] = exib["MO_HORAS"].round(2)
+        st.dataframe(exib, use_container_width=True, hide_index=True)
+        st.download_button("⬇️ Baixar OS filtradas (CSV no mesmo formato da base)",
+                           exportar_formato_csv(base_det), file_name="OrdemServico_filtrado.csv",
+                           mime="text/csv", key="dash_download")
 
 
 elif st.session_state.aba_ativa == "busca":
