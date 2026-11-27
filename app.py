@@ -3692,8 +3692,6 @@ elif st.session_state.aba_ativa == "chat":
 
     # ---- Histórico da conversa ----
     st.markdown("---")
-    if not st.session_state.mensagens_chat:
-        st.info("Faça sua primeira pergunta acima 👆")
     for msg in st.session_state.mensagens_chat:
         with st.chat_message(msg["role"]):
             if msg.get("busca"):
