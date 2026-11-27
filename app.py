@@ -1,4 +1,3 @@
-
   """
 Gerenciador de OS & Relatórios IA  —  duas bases correlacionadas (OrdemServico + MaoDeObra)
 
