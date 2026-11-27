@@ -1218,12 +1218,12 @@ def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None):
     
     d["SOLICITANTE"] = d["SOLICITANTE"].fillna("Não informado")  
     
-        # Texto completo (sem acentos, minúsculo) para pesquisa e chat (inclui os manutentores)
-        texto = pd.Series("", index=d.index)
-        for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"] + COLUNAS_TEXTO_SS:
-            texto = texto + " " + d[c].fillna("").astype(str)
-        d["TEXTO_COMPLETO"] = texto.map(_norm)
-        return d, ap, ss, erro_ss
+          # Texto completo (sem acentos, minúsculo) para pesquisa e chat (inclui os manutentores)
+          texto = pd.Series("", index=d.index)
+          for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"] + COLUNAS_TEXTO_SS:
+              texto = texto + " " + d[c].fillna("").astype(str)
+          d["TEXTO_COMPLETO"] = texto.map(_norm)
+          return d, ap, ss, erro_ss
 
 def exportar_formato_csv(d: pd.DataFrame) -> bytes:
     """Devolve as OS no MESMO formato do arquivo de entrada (OrdemServico[Column1.xxx])."""
