@@ -3666,39 +3666,39 @@ elif st.session_state.aba_ativa == "nlp":
                 st.info(f"Exibindo **{len(df_os_item)}** Ordem(ns) de Serviço para: **{item_ativo_nlp}**")
 
                 # Copia as OS selecionadas para acrescentar o manutentor executor
-df_os_detalhe = df_os_item.copy()
-
-if TEM_MO and "ap_perm" in globals() and not ap_perm.empty:
-    manutentores_por_os = (
-        ap_perm.dropna(subset=["ID"])
-        .groupby("ID")["MANUTENTOR"]
-        .agg(lambda nomes: "; ".join(sorted(set(
-            str(n).strip() for n in nomes.dropna()
-            if str(n).strip() and str(n).strip().upper() != "NÃO INFORMADO"
-        ))) or "Não informado")
-    )
-
-    df_os_detalhe["Manutentor executor"] = (
-        df_os_detalhe["ID"].map(manutentores_por_os).fillna("Não informado")
-    )
-else:
-    df_os_detalhe["Manutentor executor"] = "Não informado"
-
-candidatos_cols = [
-    "CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA",
-    "FINALIZAÇÃO", "STATUS", "Manutentor executor",
-    col_tipo_servico, "PRIORIDADE", col_item, coluna_comentario
-]
-
-cols_mostrar = list(dict.fromkeys(
-    c for c in candidatos_cols if c in df_os_detalhe.columns
-))
-
-st.dataframe(
-    df_os_detalhe[cols_mostrar],
-    use_container_width=True,
-    hide_index=True
-)
+            df_os_detalhe = df_os_item.copy()
+            
+            if TEM_MO and "ap_perm" in globals() and not ap_perm.empty:
+                manutentores_por_os = (
+                    ap_perm.dropna(subset=["ID"])
+                    .groupby("ID")["MANUTENTOR"]
+                    .agg(lambda nomes: "; ".join(sorted(set(
+                        str(n).strip() for n in nomes.dropna()
+                        if str(n).strip() and str(n).strip().upper() != "NÃO INFORMADO"
+                    ))) or "Não informado")
+                )
+            
+                df_os_detalhe["Manutentor executor"] = (
+                    df_os_detalhe["ID"].map(manutentores_por_os).fillna("Não informado")
+                )
+            else:
+                df_os_detalhe["Manutentor executor"] = "Não informado"
+            
+            candidatos_cols = [
+                "CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA",
+                "FINALIZAÇÃO", "STATUS", "Manutentor executor",
+                col_tipo_servico, "PRIORIDADE", col_item, coluna_comentario
+            ]
+            
+            cols_mostrar = list(dict.fromkeys(
+                c for c in candidatos_cols if c in df_os_detalhe.columns
+            ))
+            
+            st.dataframe(
+                df_os_detalhe[cols_mostrar],
+                use_container_width=True,
+                hide_index=True
+            )
             else:
                 st.info("👈 Clique em uma linha na tabela acima ou selecione um item no menu para carregar as Ordens de Serviço específicas.")
         else:
