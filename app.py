@@ -1,17 +1,22 @@
 """
-Gerenciador de OS & Relatórios IA  —  versão base única (OrdemServico.csv)
+Gerenciador de OS & Relatórios IA  —  duas bases correlacionadas (OrdemServico + MaoDeObra)
 
-• Uma única base (CSV exportado do Power BI, colunas no formato OrdemServico[Column1.xxx])
-  alimenta dashboard, painel das unidades, NLP, pesquisa, relatórios de IA e chat.
-• As unidades do Senac são separadas pela coluna  OrdemServico[Column1.unidade].
-• Fontes de dados (ordem de prioridade):
+• OrdemServico.csv  : 1 linha por OS (dashboard, painel das unidades, NLP, pesquisa, relatórios de IA e chat).
+• MaoDeObra.csv     : 1 linha por apontamento de manutentor em uma OS (horas trabalhadas).
+• As duas bases são ligadas por   MaoDeObra[Column1.idOrdemServico] = OrdemServico[Column1.idOrdemServico].
+  Os apontamentos são AGREGADOS por OS antes da junção (1 OS continua sendo 1 linha → contagens e KPIs não inflam).
+• As unidades do Senac vêm da coluna  OrdemServico[Column1.unidade]  (a mão de obra herda a unidade da OS).
+• Fontes de dados (a ordem vale para CADA arquivo):
     1) arquivo enviado na barra lateral (apenas usuários com acesso total "*")
-    2) link remoto em  st.secrets["BASE_OS_URL"]  (SharePoint/OneDrive, CSV ou XLSX)
-    3) arquivo local  OrdemServico.csv  na pasta do app
+    2) link de compartilhamento do OneDrive/SharePoint em st.secrets (BASE_OS_URL / BASE_MO_URL)
+    3) arquivo local (OrdemServico.csv / MaoDeObra.csv) na pasta do app
+  A base de mão de obra é opcional: sem ela o app abre normalmente, só com as OS.
 
 Segredos (.streamlit/secrets.toml):
     GROQ_API_KEY = "..."
-    BASE_OS_URL  = "https://.../OrdemServico.csv"        # opcional
+    BASE_OS_URL  = "https://.../OrdemServico.csv"     # link "Compartilhar" do OneDrive/SharePoint
+    BASE_MO_URL  = "https://.../MaoDeObra.csv"        # idem (opcional)
+    [ONEDRIVE_GRAPH]   tenant_id / client_id / client_secret   # opcional: só para links restritos à organização
     [SENHA_APP]    usuario = "senha inicial"
     [PERMISSOES]   usuario = ["*"]  ou  ["HOTEL", "CEP ZONA NORTE"]   # nomes iguais aos da coluna unidade
     [SENHAS_STORAGE] github_token / repo / path / branch               # opcional (senhas persistentes)
@@ -411,7 +416,23 @@ if not verificar_autenticacao():
 # FONTE DE DADOS: OrdemServico.csv (BASE ÚNICA PARA TODAS AS UNIDADES)
 # ==========================================
 ARQUIVO_PADRAO = "OrdemServico.csv"
+ARQUIVO_PADRAO_MO = "MaoDeObra.csv"
 CACHE_TTL = 1800
+
+# --- 2ª base: MaoDeObra.csv (1 linha = 1 apontamento de um manutentor em uma OS) ---
+COLUNAS_CSV_MO = {
+    "ID_APONT": "id",
+    "INICIO": "dataInicio",
+    "TERMINO": "dataTermino",
+    "MINUTOS": "minutosAlocados",
+    "MANUTENTOR": "manutentor",
+    "ID": "idOrdemServico",      # chave de ligação com OrdemServico[Column1.idOrdemServico]
+}
+PREFIXO_CSV_MO = "MaoDeObra[Column1."
+COLUNAS_OBRIGATORIAS_MO = ["ID", "MANUTENTOR"]
+# Apontamento acima deste limite (em minutos) é tratado como esquecido aberto / erro de lançamento
+# e NÃO entra no total de horas (na base atual: 35 apontamentos inflavam o total em ~60%).
+LIMITE_MIN_APONTAMENTO = 720   # 12 horas seguidas
 VISAO_GERAL = "VISÃO GERAL"
 
 # nome interno do app  ->  nome da coluna no CSV (sem o prefixo OrdemServico[Column1. ... ])
@@ -560,7 +581,7 @@ def ler_arquivo_os(conteudo: bytes, nome: str = "") -> pd.DataFrame:
     return pd.read_csv(io.StringIO(texto), sep=sep, dtype=str)
 
 
-def caminho_local_existente():
+def caminho_local_existente(nome_arquivo=ARQUIVO_PADRAO):
     pastas = []
     try:
         pastas.append(os.path.dirname(os.path.abspath(__file__)))
@@ -568,35 +589,114 @@ def caminho_local_existente():
         pass
     pastas.append(os.getcwd())
     for p in pastas:
-        c = os.path.join(p, ARQUIVO_PADRAO)
+        c = os.path.join(p, nome_arquivo)
         if os.path.exists(c):
             return c
     return None
 
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner="Carregando a base de OS...")
-def carregar_base(url, arquivo_bytes, nome_arquivo, caminho_local, mtime):
-    """Retorna (df_bruto, origem, erro). Não usa st.* (roda dentro do cache)."""
+# ---------- Download de arquivos compartilhados (OneDrive / SharePoint) ----------
+_UA = {"User-Agent": "Mozilla/5.0"}
+_HOSTS_MS = ("1drv.ms", "onedrive.live.com", "sharepoint.com", "sharepoint.us")
+
+
+def _eh_html(conteudo: bytes) -> bool:
+    """Link sem permissão devolve a página de login/visualização (HTML) em vez do arquivo."""
+    return conteudo.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<"
+
+
+def _codificar_share(url: str) -> str:
+    """Formato 'u!<base64url>' exigido pelas APIs de shares do OneDrive/Graph."""
+    return "u!" + base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _token_graph():
+    """Token de aplicativo do Azure AD (opcional) — só para links restritos à organização."""
     try:
-        if arquivo_bytes is not None:
-            return ler_arquivo_os(arquivo_bytes, nome_arquivo), f"arquivo enviado ({nome_arquivo})", None
-        if url:
-            link = url
-            if "?" in link and "download=1" not in link:
-                link += "&download=1"
-            elif "?" not in link:
-                link += "?download=1"
-            resp = requests.get(link, headers={"User-Agent": "Mozilla/5.0"}, timeout=90)
-            if resp.status_code != 200:
-                return None, "", f"Erro HTTP {resp.status_code} ao baixar a base (secrets: BASE_OS_URL)."
-            return ler_arquivo_os(resp.content, link.split("?")[0]), "link remoto (BASE_OS_URL)", None
-        if caminho_local:
-            with open(caminho_local, "rb") as f:
-                return ler_arquivo_os(f.read(), caminho_local), f"arquivo local ({os.path.basename(caminho_local)})", None
-        return None, "", (f"Nenhuma base encontrada. Coloque `{ARQUIVO_PADRAO}` na pasta do app, configure "
-                          f"`BASE_OS_URL` em secrets ou envie o arquivo pela barra lateral.")
+        cfg = dict(st.secrets["ONEDRIVE_GRAPH"]) if hasattr(st, "secrets") and "ONEDRIVE_GRAPH" in st.secrets else None
+    except Exception:
+        cfg = None
+    if not cfg or not all(cfg.get(k) for k in ("tenant_id", "client_id", "client_secret")):
+        return None
+    r = requests.post(
+        f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token",
+        data={"grant_type": "client_credentials", "client_id": cfg["client_id"],
+              "client_secret": cfg["client_secret"], "scope": "https://graph.microsoft.com/.default"},
+        timeout=30)
+    r.raise_for_status()
+    return r.json()["access_token"]
+
+
+def baixar_arquivo_compartilhado(url: str):
+    """Baixa o arquivo de um link de compartilhamento. Retorna (bytes, erro).
+    Tenta, em ordem: download direto (?download=1), API de shares e, se houver credenciais
+    em [ONEDRIVE_GRAPH], a Microsoft Graph API (links restritos à organização)."""
+    url = url.strip()
+    host = re.sub(r"^https?://", "", url).split("/")[0].lower()
+    eh_ms = any(host == h or host.endswith("." + h) for h in _HOSTS_MS)
+    if not eh_ms:
+        candidatos = [(url, {})]
+    else:
+        enc = _codificar_share(url)
+        direto = url if "download=1" in url else url + ("&" if "?" in url else "?") + "download=1"
+        api_pessoal = f"https://api.onedrive.com/v1.0/shares/{enc}/root/content"
+        api_sharepoint = f"https://{host}/_api/v2.0/shares/{enc}/driveitem/content"
+        if host in ("1drv.ms", "onedrive.live.com"):
+            candidatos = [(api_pessoal, {}), (direto, {})]
+        else:
+            candidatos = [(direto, {}), (api_sharepoint, {})]
+        try:
+            token = _token_graph()
+        except Exception:
+            token = None
+        if token:
+            candidatos.append((f"https://graph.microsoft.com/v1.0/shares/{enc}/driveItem/content",
+                               {"Authorization": f"Bearer {token}"}))
+    erros = []
+    for link, extra in candidatos:
+        try:
+            r = requests.get(link, headers={**_UA, **extra}, timeout=90, allow_redirects=True)
+        except Exception as e:
+            erros.append(type(e).__name__)
+            continue
+        if r.status_code != 200:
+            erros.append(f"HTTP {r.status_code}")
+            continue
+        if _eh_html(r.content):
+            erros.append("o link devolveu uma página de login/visualização (sem permissão de download)")
+            continue
+        return r.content, None
+    return None, "; ".join(dict.fromkeys(erros)) or "sem resposta"
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Carregando as bases (OS e mão de obra)...")
+def _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime):
+    """Lê UMA das bases (rotulo = 'OS' ou 'MO'). Erros são levantados (assim NÃO ficam em cache por 30 min).
+    Retorna (df_bruto, origem, carregado_em); df_bruto=None quando nenhuma fonte foi configurada."""
+    agora = pd.Timestamp.now()
+    if arquivo_bytes is not None:
+        return ler_arquivo_os(arquivo_bytes, nome_arquivo), f"arquivo enviado ({nome_arquivo})", agora
+    if url:
+        conteudo, erro = baixar_arquivo_compartilhado(url)
+        if erro:
+            raise RuntimeError(f"Não foi possível baixar a base {rotulo} do link compartilhado ({erro}).")
+        return ler_arquivo_os(conteudo, url.split("?")[0]), "OneDrive/SharePoint (link compartilhado)", agora
+    if caminho_local:
+        with open(caminho_local, "rb") as f:
+            return ler_arquivo_os(f.read(), caminho_local), f"arquivo local ({os.path.basename(caminho_local)})", agora
+    return None, "", agora
+
+
+def carregar_base(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime):
+    """Retorna (df_bruto, origem, erro, carregado_em)."""
+    try:
+        df, origem, quando = _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime)
+        return df, origem, None, quando
     except Exception as e:
-        return None, "", f"Falha ao ler a base: {e}"
+        return None, "", str(e), None
+
+
+carregar_base.clear = _carregar_base_cache.clear   # mantém os botões "Recarregar" funcionando
 
 
 def padronizar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
@@ -642,6 +742,92 @@ def padronizar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
                       if "MÃO DE OBRA EXTERNA" in d.columns else 0.0)
     d["CUSTO_TOT"] = d["CUSTO_MAT"] + d["CUSTO_MOE"]
     return d
+
+
+# ==========================================
+# MÃO DE OBRA (2ª base) E LIGAÇÃO COM AS OS
+# ==========================================
+def padronizar_mao_de_obra(df_bruto: pd.DataFrame) -> pd.DataFrame:
+    """MaoDeObra[Column1.xxx] -> colunas internas. 1 linha = 1 apontamento de um manutentor em uma OS."""
+    d = df_bruto.copy()
+    mapa = {_chave(v): k for k, v in COLUNAS_CSV_MO.items()}
+    d = d.rename(columns={c: mapa.get(_chave(_nome_coluna_csv(c)), _nome_coluna_csv(c).upper()) for c in d.columns})
+
+    faltando = [c for c in COLUNAS_OBRIGATORIAS_MO if c not in d.columns]
+    if faltando:
+        esperado = ", ".join(f"{PREFIXO_CSV_MO}{COLUNAS_CSV_MO[c]}]" for c in faltando)
+        raise ValueError(f"colunas obrigatórias ausentes na base de mão de obra: {esperado}. "
+                         f"Colunas encontradas: {list(df_bruto.columns)}")
+    for c in COLUNAS_CSV_MO:
+        if c not in d.columns:
+            d[c] = np.nan
+
+    d["MANUTENTOR"] = _limpar_texto(d["MANUTENTOR"]).str.upper().fillna("NÃO INFORMADO")
+    d["INICIO"] = _parse_data(d["INICIO"])
+    d["TERMINO"] = _parse_data(d["TERMINO"])
+    d["ID"] = pd.to_numeric(d["ID"], errors="coerce").astype("Int64")
+    d["ID_APONT"] = pd.to_numeric(d["ID_APONT"], errors="coerce").astype("Int64")
+    d["MINUTOS"] = pd.to_numeric(d["MINUTOS"], errors="coerce")
+    # sem minutos mas com início e término: calcula a duração
+    calc = ((d["TERMINO"] - d["INICIO"]).dt.total_seconds() / 60).round()
+    d["MINUTOS"] = d["MINUTOS"].fillna(calc)
+
+    d = d.dropna(subset=["ID"])
+    d = d.drop_duplicates(subset=["ID", "MANUTENTOR", "INICIO", "TERMINO"], keep="first")   # duplicados exatos
+
+    d["AP_EM_ANDAMENTO"] = d["MINUTOS"].isna()                      # sem término: ainda aberto
+    d["AP_ANOMALO"] = d["MINUTOS"] > LIMITE_MIN_APONTAMENTO          # esquecido aberto / erro de lançamento
+    d["MINUTOS_VALIDOS"] = d["MINUTOS"].where(~d["AP_ANOMALO"]).fillna(0).clip(lower=0)
+    d["HORAS"] = d["MINUTOS_VALIDOS"] / 60
+    d["MES_REF"] = d["INICIO"].dt.to_period("M").dt.to_timestamp()
+    return d.reset_index(drop=True)
+
+
+COLS_OS_NO_APONT = ["ID", "CÓDIGO", "UNIDADE", "STATUS", "STATUS_GRUPO", "TIPO DE MANUTENÇÃO", "PRIORIDADE",
+                    "CATEGORIA_NLP", "TIPO DE FALHA", "PLANO DE MANUTENÇÃO", "ABERTO EM", "FINALIZAÇÃO"]
+
+
+def integrar_mao_de_obra(os_df: pd.DataFrame, ap: pd.DataFrame):
+    """Liga as duas bases pela chave ID (= idOrdemServico). Retorna (os_df, apontamentos_enriquecidos).
+    • os_df : as OS + colunas MO_* (apontamentos AGREGADOS por OS → continua 1 linha por OS, nada se duplica)
+    • ap_enr: cada apontamento + atributos da OS (unidade, categoria, tipo...) → análises por manutentor"""
+    g = ap.groupby("ID")
+    agg = pd.DataFrame({
+        "MO_MINUTOS": g["MINUTOS_VALIDOS"].sum(),
+        "MO_APONTAMENTOS": g.size(),
+        "MO_QTD_MANUTENTORES": g["MANUTENTOR"].nunique(),
+        "MO_MANUTENTORES": g["MANUTENTOR"].agg(lambda s: "; ".join(sorted(s.unique()))),
+        "MO_PRIMEIRO_INICIO": g["INICIO"].min(),
+        "MO_ULTIMO_TERMINO": g["TERMINO"].max(),
+    }).reset_index()
+
+    d = os_df.merge(agg, on="ID", how="left")
+    d["MO_MINUTOS"] = d["MO_MINUTOS"].fillna(0.0)
+    d["MO_HORAS"] = d["MO_MINUTOS"] / 60   # valor exato; arredonda-se só na exibição
+    d["MO_APONTAMENTOS"] = d["MO_APONTAMENTOS"].fillna(0).astype(int)
+    d["MO_QTD_MANUTENTORES"] = d["MO_QTD_MANUTENTORES"].fillna(0).astype(int)
+
+    os_unico = os_df.drop_duplicates("ID")[[c for c in COLS_OS_NO_APONT if c in os_df.columns]]
+    e = ap.merge(os_unico, on="ID", how="left", indicator=True)
+    e["VINCULADA"] = e["_merge"] == "both"
+    e = e.drop(columns="_merge")
+    e["UNIDADE"] = e["UNIDADE"].fillna("SEM OS VINCULADA")
+    return d, e
+
+
+def qualidade_integracao(n_linhas_mo, ap, os_df):
+    """Diagnóstico da ligação entre as duas bases (mostrado só a quem tem acesso total)."""
+    orf = ap[~ap["VINCULADA"]]
+    anom = ap[ap["AP_ANOMALO"]]
+    conc = os_df[os_df["STATUS_GRUPO"] == "Concluídas"]
+    return {
+        "linhas_mo": int(n_linhas_mo), "descartados": int(n_linhas_mo - len(ap)), "apontamentos": len(ap),
+        "orfaos": len(orf), "os_orfas": int(orf["ID"].nunique()),
+        "anomalos": len(anom), "h_desc": float(anom["MINUTOS"].sum() / 60),
+        "andamento": int(ap["AP_EM_ANDAMENTO"].sum()),
+        "os_com_mo": int((os_df["MO_APONTAMENTOS"] > 0).sum()), "os_total": len(os_df),
+        "conc": len(conc), "conc_sem_mo": int((conc["MO_APONTAMENTOS"] == 0).sum()),
+    }
 
 
 # ==========================================
@@ -814,8 +1000,8 @@ def classificar_texto_nlp(df: pd.DataFrame, coluna_texto: str) -> pd.DataFrame:
     return df_cls
 
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner="Preparando a base (datas, status e classificação NLP)...")
-def preparar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Preparando as bases (datas, status, classificação NLP e mão de obra)...")
+def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None):
     """Padroniza o CSV e cria TODAS as colunas auxiliares usadas por dashboard, painel, pesquisa e chat."""
     d = padronizar_base(df_bruto)
     hoje = pd.Timestamp.today().normalize()
@@ -845,12 +1031,25 @@ def preparar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
     d["TEXTO_NLP"] = d["OBSERVAÇÃO ABERTURA"].fillna("") + " " + d["PLANO DE MANUTENÇÃO"].fillna("")
     d = classificar_texto_nlp(d, "TEXTO_NLP")
 
-    # Texto completo (sem acentos, minúsculo) para pesquisa e chat
+    # Mão de obra: liga a 2ª base (MaoDeObra.csv) pela chave ID (= idOrdemServico)
+    ap = None
+    if df_bruto_mo is not None and len(df_bruto_mo):
+        d, ap = integrar_mao_de_obra(d, padronizar_mao_de_obra(df_bruto_mo))
+    else:
+        d["MO_MINUTOS"] = 0.0
+        d["MO_HORAS"] = 0.0
+        d["MO_APONTAMENTOS"] = 0
+        d["MO_QTD_MANUTENTORES"] = 0
+        d["MO_MANUTENTORES"] = None
+        d["MO_PRIMEIRO_INICIO"] = pd.NaT
+        d["MO_ULTIMO_TERMINO"] = pd.NaT
+
+    # Texto completo (sem acentos, minúsculo) para pesquisa e chat (inclui os manutentores)
     texto = pd.Series("", index=d.index)
-    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP"]:
+    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"]:
         texto = texto + " " + d[c].fillna("").astype(str)
     d["TEXTO_COMPLETO"] = texto.map(_norm)
-    return d
+    return d, ap
 
 
 def exportar_formato_csv(d: pd.DataFrame) -> bytes:
@@ -931,6 +1130,10 @@ def gerar_relatorio_ia(termo: str, df_filtrado: pd.DataFrame, api_key: str) -> s
         contexto.append(f"Tempo médio de resolução (abertura→finalização): {df_filtrado['TEMPO_RESOLUCAO_DIAS'].mean():.1f} dias")
     if df_filtrado["CUSTO_TOT"].sum() > 0:
         contexto.append(f"Custo total: {formatar_moeda_br(df_filtrado['CUSTO_TOT'].sum())}")
+    if "MO_HORAS" in df_filtrado.columns and df_filtrado["MO_HORAS"].sum() > 0:
+        contexto.append(f"Mão de obra apontada: {df_filtrado['MO_HORAS'].sum():.1f} h em "
+                        f"{int((df_filtrado['MO_APONTAMENTOS'] > 0).sum())} OS; manutentores que mais atuaram: "
+                        f"{df_filtrado['MO_MANUTENTORES'].dropna().str.split('; ').explode().value_counts().head(6).to_dict()}")
     contexto_txt = "\n".join(contexto)
 
     prompt = f"""Você é um especialista em manutenção de Ordens de Serviço (OS) de uma rede de unidades do Senac (escolas, hotel e unidades móveis).
@@ -976,7 +1179,8 @@ def obter_modelo_chat(client) -> str:
     return obter_modelo_ativo(client, "ok")
 
 
-COLUNAS_OCULTAS_IA = ("TEXTO_NLP", "TEXTO_COMPLETO", "ID", "MES_REF", "CANCELADO EM")
+COLUNAS_OCULTAS_IA = ("TEXTO_NLP", "TEXTO_COMPLETO", "ID", "MES_REF", "CANCELADO EM",
+                      "MO_MINUTOS", "MO_PRIMEIRO_INICIO", "MO_ULTIMO_TERMINO")
 
 
 def preparar_df_chat(df: pd.DataFrame) -> pd.DataFrame:
@@ -1018,7 +1222,7 @@ def descrever_esquema(d: pd.DataFrame) -> str:
     return "\n".join(linhas)
 
 
-def montar_estatisticas_globais(d: pd.DataFrame) -> str:
+def montar_estatisticas_globais(d: pd.DataFrame, ap=None) -> str:
     partes = [f"Total de registros: {len(d)}"]
 
     if "ABERTO EM" in d.columns and d["ABERTO EM"].notna().any():
@@ -1048,6 +1252,21 @@ def montar_estatisticas_globais(d: pd.DataFrame) -> str:
     if "ANO_MES" in d.columns:
         partes.append(f"OS por mês: {d['ANO_MES'].value_counts().sort_index().to_dict()}")
 
+    if "MO_HORAS" in d.columns and d["MO_HORAS"].sum() > 0:
+        com = d["MO_APONTAMENTOS"] > 0
+        partes.append(f"Horas totais de mão de obra apontadas: {d['MO_HORAS'].sum():.1f} h em {int(com.sum())} OS "
+                      f"(média de {d.loc[com, 'MO_HORAS'].mean():.1f} h por OS com apontamento)")
+        for rotulo, col in [("Horas de mão de obra por unidade", "UNIDADE"),
+                            ("Horas de mão de obra por categoria", "CATEGORIA_NLP"),
+                            ("Horas de mão de obra por tipo de manutenção", "TIPO DE MANUTENÇÃO")]:
+            r = d.groupby(col)["MO_HORAS"].sum().sort_values(ascending=False).head(10).round(1)
+            partes.append(f"{rotulo}: {r.to_dict()}")
+        if ap is not None and len(ap):
+            top = (ap.groupby("MANUTENTOR").agg(horas=("HORAS", "sum"), n_os=("ID", "nunique"))
+                   .sort_values("horas", ascending=False).head(15))
+            partes.append("Horas por manutentor (exato, por apontamento): "
+                          + str({k: f"{v['horas']:.1f} h em {v['n_os']} OS" for k, v in top.iterrows()}))
+
     return "\n".join(partes)
 
 
@@ -1065,7 +1284,8 @@ def planejar_consulta(client, modelo, pergunta, esquema, historico) -> dict:
     """A IA converte a pergunta em um plano estruturado (não executa nada)."""
     hist_txt = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in (historico or [])[-4:])
     metricas = [c for c in ("TEMPO_DIAS", "TEMPO_RESOLUCAO_DIAS", "DIAS_ATRASO", "IDADE_DIAS",
-                            "CUSTO_TOT", "CUSTO_MAT", "CUSTO_MOE") if f"- {c} (" in esquema]
+                            "CUSTO_TOT", "CUSTO_MAT", "CUSTO_MOE",
+                            "MO_HORAS", "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES") if f"- {c} (" in esquema]
     prompt = f"""Hoje é {pd.Timestamp.today():%d/%m/%Y}.
 Você converte perguntas sobre uma base de Ordens de Serviço (OS) de manutenção das unidades do Senac em um plano de consulta JSON.
 
@@ -1101,6 +1321,7 @@ Regras:
 - op permitidos: igual, diferente, contem, em, maior, menor, entre (valor = [inicio, fim]; datas AAAA-MM-DD).
 - metrica: contagem, soma, media, max ou min; se não for contagem, informe coluna_metrica numérica ({', '.join(metricas) or 'nenhuma disponível'}).
 - agrupar_por: no máximo 2 colunas (ANO_MES para evolução mensal, STATUS_GRUPO, CATEGORIA_NLP, UNIDADE, TIPO DE MANUTENÇÃO, PLANO DE MANUTENÇÃO, SOLICITANTE etc.).
+- Mão de obra: MO_HORAS = horas totais apontadas na OS (soma de todos os manutentores); MO_MANUTENTORES = nomes de quem atuou; MO_QTD_MANUTENTORES e MO_APONTAMENTOS = quantidades. Perguntas sobre horas/esforço/produtividade: modo "agregar" com metrica soma ou media em MO_HORAS. Perguntas sobre um manutentor específico: busca_todas com o nome (minúsculo, sem acento), ex.: [["igor miranda"]].
 - Pergunta conceitual (sem dados): modo "agregar" com tudo vazio."""
 
     kwargs = dict(messages=[{"role": "user", "content": prompt}], model=modelo,
@@ -1158,6 +1379,8 @@ def _colunas_exibicao(d: pd.DataFrame) -> list:
             "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA", "SOLICITANTE"]
     if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
         base.append("CUSTO_TOT")
+    if "MO_HORAS" in d.columns and d["MO_HORAS"].sum() > 0:
+        base += ["MO_HORAS", "MO_MANUTENTORES"]
     return [c for c in base if c in d.columns]
 
 
@@ -1227,6 +1450,11 @@ def perfil_conjunto(d: pd.DataFrame) -> str:
         p.append(f"Tempo médio de atendimento: {d['TEMPO_DIAS'].mean():.1f} dias")
     if "TEMPO_RESOLUCAO_DIAS" in d.columns and d["TEMPO_RESOLUCAO_DIAS"].notna().any():
         p.append(f"Tempo médio de resolução: {d['TEMPO_RESOLUCAO_DIAS'].mean():.1f} dias")
+    if "MO_HORAS" in d.columns and d["MO_HORAS"].sum() > 0:
+        p.append(f"Horas de mão de obra apontadas: {d['MO_HORAS'].sum():.1f} h em {int((d['MO_APONTAMENTOS'] > 0).sum())} OS")
+        mn = d["MO_MANUTENTORES"].dropna().str.split("; ").explode().value_counts().head(8).to_dict()
+        if mn:
+            p.append(f"Manutentores que mais atuaram (nº de OS): {mn}")
     return "\n".join(p)
 
 
@@ -1337,7 +1565,7 @@ def buscar_linhas_relevantes(d: pd.DataFrame, pergunta: str, k: int = 15) -> pd.
         return d.head(k)
 
 def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.DataFrame,
-                                              api_key: str, historico=None, termo_busca=None):
+                                              api_key: str, historico=None, termo_busca=None, df_ap=None):
     """Pesquisa como a Pesquisa Textual e responde com inteligência.
     Retorna (resposta_texto, tabela_de_OS_encontradas_ou_None, resumo_da_busca)."""
     if not api_key:
@@ -1352,7 +1580,7 @@ def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.Data
     try:
         d = preparar_df_chat(df)
         esquema = descrever_esquema(d)
-        stats_globais = montar_estatisticas_globais(d)
+        stats_globais = montar_estatisticas_globais(d, df_ap)
 
         plano = planejar_consulta(client, modelo, pergunta_usuario, esquema, historico)
 
@@ -1604,12 +1832,59 @@ def _lider(serie):
 
 
 TEM_CUSTO = False   # ligado quando o CSV traz colunas de custo (o CSV atual não traz)
+TEM_MO = False      # ligado quando a base MaoDeObra.csv foi carregada e ligada às OS
 CORES_SEQ = px.colors.qualitative.Set2
 
 
 def abreviar(txt, n=52):
     txt = re.sub(r"\s+", " ", str(txt)).strip()
     return txt if len(txt) <= n else txt[:n - 1] + "…"
+
+
+def _fmt_horas(h, casas=0):
+    try:
+        h = float(h)
+    except Exception:
+        return "—"
+    if pd.isna(h):
+        return "—"
+    txt = f"{h:,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{txt} h"
+
+
+def _manutentores_de(d):
+    """Conjunto de manutentores que atuaram nas OS de `d` (coluna MO_MANUTENTORES = 'A; B; C')."""
+    if "MO_MANUTENTORES" not in d.columns:
+        return set()
+    nomes = set()
+    for s in d["MO_MANUTENTORES"].dropna():
+        nomes.update(x for x in str(s).split("; ") if x)
+    return nomes
+
+
+def resumo_mo(d):
+    """Indicadores de mão de obra de um conjunto de OS (já agregadas por OS)."""
+    com = d[d["MO_APONTAMENTOS"] > 0]
+    conc = d[d["STATUS_GRUPO"] == "Concluídas"]
+    sem = int((conc["MO_APONTAMENTOS"] == 0).sum())
+    return {"horas": float(d["MO_HORAS"].sum()), "os_com": len(com),
+            "h_os": float(com["MO_HORAS"].mean()) if len(com) else np.nan,
+            "manut": len(_manutentores_de(d)), "conc_sem": sem,
+            "cobertura": (1 - sem / len(conc)) * 100 if len(conc) else np.nan}
+
+
+def cards_mao_de_obra(d):
+    """4 cards de KPI de mão de obra (dashboard e painel das unidades)."""
+    r = resumo_mo(d)
+    return [
+        card_kpi("Horas de mão de obra", _fmt_horas(r["horas"]), PALETA["teal"],
+                 f"em {_fmt_int(r['os_com'])} OS com apontamento"),
+        card_kpi("Horas médias por OS", _fmt_horas(r["h_os"], 1), PALETA["azul_claro"], "só OS com apontamento"),
+        card_kpi("Manutentores", _fmt_int(r["manut"]), PALETA["roxo"], "atuaram nas OS do período"),
+        card_kpi("Cobertura de apontamento", _fmt_pct(r["cobertura"]),
+                 PALETA["verde"] if r["conc_sem"] == 0 else PALETA["laranja"],
+                 f"{_fmt_int(r['conc_sem'])} concluídas sem mão de obra"),
+    ]
 
 
 def gerar_destaques(d: pd.DataFrame, col_foco=None) -> list:
@@ -1745,6 +2020,10 @@ def _metricas_unidade(d):
     tempo = d["TEMPO_DIAS"].mean() if total and d["TEMPO_DIAS"].notna().any() else np.nan
     ultima = d["ABERTO EM"].max() if total else pd.NaT
     sit, cor = _situacao(total, conf)
+    com_mo = d[d["MO_APONTAMENTOS"] > 0] if "MO_APONTAMENTOS" in d.columns else d.iloc[0:0]
+    horas = float(d["MO_HORAS"].sum()) if "MO_HORAS" in d.columns else 0.0
+    h_os = float(com_mo["MO_HORAS"].mean()) if len(com_mo) else np.nan
+    n_manut = len(_manutentores_de(d))
 
     return {
         "total": total, "conc": n_conc, "prog": n_prog, "pend": n_pend, "canc": n_canc,
@@ -1754,6 +2033,7 @@ def _metricas_unidade(d):
         "custo": float(d["CUSTO_TOT"].sum()),
         "setor": _lider(d["CATEGORIA_NLP"]), "tipo": _lider(d["TIPO DE MANUTENÇÃO"]),
         "ultima": ultima, "sit": sit, "cor": cor,
+        "horas": horas, "h_os": h_os, "manut": n_manut,
     }
 
 
@@ -1781,6 +2061,8 @@ def _card_unidade_html(nome, m, erro=""):
     setor = f'{_esc(str(m["setor"][0]))} ({m["setor"][1]})' if m["setor"] else "—"
     tipo = f'{_esc(str(m["tipo"][0]))} ({m["tipo"][1]})' if m["tipo"] else "—"
     ultima = f"{m['ultima']:%d/%m/%Y}" if pd.notna(m["ultima"]) else "—"
+    linha_mo = (f"<br>👷 Mão de obra: <b>{_fmt_horas(m['horas'])}</b> · {m['manut']} manutentor(es)"
+                if TEM_MO else "")
 
     return (f'<div class="un-card" style="border-top-color:{m["cor"]};">'
             f'<div class="un-head"><span class="un-name">{_esc(nome)}</span>'
@@ -1789,7 +2071,7 @@ def _card_unidade_html(nome, m, erro=""):
             f'<div class="un-bar">{segmentos}</div>'
             f'<div class="un-grid">{grade}</div>'
             f'<div class="un-foot">🏷️ Categoria líder: <b>{setor}</b><br>'
-            f'🛠️ Tipo líder: <b>{tipo}</b><br>📅 Última OS aberta: <b>{ultima}</b></div></div>')
+            f'🛠️ Tipo líder: <b>{tipo}</b><br>📅 Última OS aberta: <b>{ultima}</b>{linha_mo}</div></div>')
 
 
 def _abrir_unidade(nome):
@@ -1807,7 +2089,7 @@ def renderizar_painel_unidades(base_perm, unidades):
     st.markdown(
         f'<div class="hero"><div><div class="hero-title">Painel Geral das Unidades</div>'
         f'<div class="hero-sub">Consulta geral · indicadores de todas as unidades lado a lado · '
-        f'fonte: coluna <i>unidade</i> do OrdemServico.csv</div></div>'
+        f'fonte: OrdemServico.csv (coluna <i>unidade</i>) + MaoDeObra.csv (ligada pelo id da OS)</div></div>'
         f'<div class="hero-badge">{len(unidades)} unidades · {_fmt_int(len(base_perm))} OS</div></div>',
         unsafe_allow_html=True)
 
@@ -1826,7 +2108,7 @@ def renderizar_painel_unidades(base_perm, unidades):
         filtro_sit = st.selectbox("Situação", ["Todas", "Crítico", "Atenção", "Dentro da meta", "Sem OS no período"])
     with c3:
         ordem = st.selectbox("Ordenar por", ["Nome (A–Z)", "Menor conformidade", "Maior nº de OS",
-                                             "Maior backlog", "Maior custo"])
+                                             "Maior backlog", "Maior custo"] + (["Mais horas de mão de obra"] if TEM_MO else []))
     with c4:
         st.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
         if st.button("🔄 Atualizar dados", use_container_width=True, key="painel_atualizar"):
@@ -1872,6 +2154,12 @@ def renderizar_painel_unidades(base_perm, unidades):
         with col:
             st.markdown(card, unsafe_allow_html=True)
 
+    if TEM_MO:
+        st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+        for col, card in zip(st.columns(4), cards_mao_de_obra(df_p)):
+            with col:
+                st.markdown(card, unsafe_allow_html=True)
+
     # ---------- Destaques automáticos ----------
     ativas = [r for r in registros if r["m"]["total"] > 0 and pd.notna(r["m"]["conf"])]
     if ativas:
@@ -1889,6 +2177,10 @@ def renderizar_painel_unidades(base_perm, unidades):
             chips.append(f"⏳ Mais OS pendentes há +30 dias: <b>{_esc(maior_bl['nome'])}</b> ({_fmt_int(maior_bl['m']['pend30'])})")
         if maior_atr["m"]["atras"]:
             chips.append(f"🚨 Mais OS atrasadas: <b>{_esc(maior_atr['nome'])}</b> ({_fmt_int(maior_atr['m']['atras'])})")
+        if TEM_MO:
+            maior_h = max(ativas, key=lambda r: r["m"]["horas"])
+            if maior_h["m"]["horas"] > 0:
+                chips.append(f"👷 Mais horas de mão de obra: <b>{_esc(maior_h['nome'])}</b> ({_fmt_horas(maior_h['m']['horas'])})")
         if TEM_CUSTO:
             maior_custo = max(ativas, key=lambda r: r["m"]["custo"])
             if maior_custo["m"]["custo"] > 0:
@@ -1911,6 +2203,8 @@ def renderizar_painel_unidades(base_perm, unidades):
             return (0, -m["pend"], r["nome"])
         if ordem == "Maior custo":
             return (0, -(m["custo"] if TEM_CUSTO else m["atras"]), r["nome"])
+        if ordem == "Mais horas de mão de obra":
+            return (0, -m["horas"], r["nome"])
         return (0, 0, r["nome"])
 
     registros.sort(key=chave_ordem)
@@ -2038,6 +2332,27 @@ def renderizar_painel_unidades(base_perm, unidades):
                 fig = _barras_horizontais([r["nome"] for r in ordenado], series, altura, empilhar=True)
                 mostrar(fig, key="painel_prioridade")
 
+        if TEM_MO and any(r["m"]["horas"] > 0 for r in comp):
+            g7, g8 = st.columns(2)
+            with g7:
+                titulo_grafico("Horas de mão de obra por unidade", "Horas apontadas pelos manutentores nas OS da unidade")
+                ordenado = sorted(comp, key=lambda r: r["m"]["horas"])
+                fig = _barras_horizontais([r["nome"] for r in ordenado],
+                                          [("Horas", [round(r["m"]["horas"]) for r in ordenado], PALETA["teal"])],
+                                          altura)
+                mostrar(fig, key="painel_horas")
+            with g8:
+                titulo_grafico("Esforço médio por OS", "Horas médias de mão de obra por OS com apontamento")
+                ordenado = sorted([r for r in comp if pd.notna(r["m"]["h_os"])], key=lambda r: r["m"]["h_os"])
+                fig = go.Figure(go.Bar(
+                    x=[round(r["m"]["h_os"], 1) for r in ordenado], y=[r["nome"] for r in ordenado],
+                    orientation="h", marker_color=PALETA["azul_claro"], cliponaxis=False, textposition="outside",
+                    text=[f"{r['m']['h_os']:.1f} h".replace(".", ",") for r in ordenado]))
+                estilizar(fig, altura, legenda=False)
+                fig.update_yaxes(automargin=True, title_text="")
+                fig.update_xaxes(showgrid=True, gridcolor="#1F2A44")
+                mostrar(fig, key="painel_horas_os")
+
     # ---------- Tabela detalhada ----------
     secao("📋 Tabela detalhada")
     linhas = []
@@ -2050,6 +2365,9 @@ def renderizar_painel_unidades(base_perm, unidades):
             "Conformidade (%)": None if pd.isna(m["conf"]) else round(m["conf"], 1),
             "Tempo médio (dias)": None if pd.isna(m["tempo"]) else round(m["tempo"], 1),
         }
+        if TEM_MO:
+            linha.update({"Horas de MO": round(m["horas"], 1), "Manutentores": m["manut"],
+                          "Horas por OS": None if pd.isna(m["h_os"]) else round(m["h_os"], 1)})
         if TEM_CUSTO:
             linha.update({"Custo materiais": m["mat"], "Custo mão de obra": m["moe"], "Custo total": m["custo"]})
         linha.update({
@@ -2142,43 +2460,63 @@ def unidades_permitidas_do_usuario(usuario, todas):
 usuario_logado = st.session_state.get("usuario_atual", "")
 acesso_total = "*" in _acesso_bruto(usuario_logado)
 
-# ---------- Base de dados (OrdemServico.csv) ----------
+# ---------- Bases de dados (OrdemServico.csv + MaoDeObra.csv) ----------
 st.sidebar.markdown("---")
-st.sidebar.subheader("🗂️ Base de dados")
+st.sidebar.subheader("🗂️ Bases de dados")
 # Envio manual de arquivo só para quem tem acesso a todas as unidades
-arquivo_carregado = (st.sidebar.file_uploader("Enviar OrdemServico.csv manualmente", type=["csv", "xls", "xlsx"])
-                     if acesso_total else None)
+if acesso_total:
+    arq_os_up = st.sidebar.file_uploader("Enviar OrdemServico.csv manualmente", type=["csv", "xls", "xlsx"], key="up_os")
+    arq_mo_up = st.sidebar.file_uploader("Enviar MaoDeObra.csv manualmente", type=["csv", "xls", "xlsx"], key="up_mo")
+else:
+    arq_os_up = arq_mo_up = None
 if st.sidebar.button("🔄 Recarregar dados", use_container_width=True, key="side_recarregar"):
     carregar_base.clear()
     preparar_base.clear()
     st.rerun()
 
-url_base = ""
-try:
-    if hasattr(st, "secrets") and "BASE_OS_URL" in st.secrets:
-        url_base = st.secrets["BASE_OS_URL"]
-except Exception:
-    pass
 
-_caminho_local = caminho_local_existente()
-_mtime = os.path.getmtime(_caminho_local) if _caminho_local else 0
-df_bruto, origem_base, erro_base = carregar_base(
-    url_base,
-    arquivo_carregado.getvalue() if arquivo_carregado is not None else None,
-    arquivo_carregado.name if arquivo_carregado is not None else "",
-    _caminho_local, _mtime)
+def _secret(nome):
+    try:
+        if hasattr(st, "secrets") and nome in st.secrets:
+            return str(st.secrets[nome]).strip()
+    except Exception:
+        pass
+    return ""
 
-if erro_base or df_bruto is None:
-    st.error(f"❌ {erro_base or 'Não foi possível carregar a base.'}")
+
+def _carregar(rotulo, arquivo_padrao, upload, url):
+    caminho = caminho_local_existente(arquivo_padrao)
+    mtime = os.path.getmtime(caminho) if caminho else 0
+    return carregar_base(rotulo, url,
+                         upload.getvalue() if upload is not None else None,
+                         upload.name if upload is not None else "", caminho, mtime)
+
+
+df_bruto, origem_base, erro_base, quando_os = _carregar("OS", ARQUIVO_PADRAO, arq_os_up, _secret("BASE_OS_URL"))
+df_bruto_mo, origem_mo, erro_mo, quando_mo = _carregar("MO", ARQUIVO_PADRAO_MO, arq_mo_up, _secret("BASE_MO_URL"))
+
+if df_bruto is None:
+    st.error(f"❌ {erro_base or ('Nenhuma base de OS encontrada. Coloque `' + ARQUIVO_PADRAO + '` na pasta do app, configure `BASE_OS_URL` em secrets (link do OneDrive/SharePoint) ou envie o arquivo pela barra lateral.')}")
     st.stop()
+if erro_mo:
+    st.warning(f"⚠️ Base de mão de obra indisponível — o painel abre somente com as OS. {erro_mo}")
 
 try:
-    base_total = preparar_base(df_bruto)
+    base_total, ap_total = preparar_base(df_bruto, df_bruto_mo)
 except Exception as e:
-    st.error(f"❌ A base não está no formato esperado: {e}")
-    st.stop()
+    if df_bruto_mo is None:
+        st.error(f"❌ A base não está no formato esperado: {e}")
+        st.stop()
+    st.warning(f"⚠️ A base de mão de obra não está no formato esperado ({e}). O painel abre somente com as OS.")
+    df_bruto_mo = None
+    try:
+        base_total, ap_total = preparar_base(df_bruto, None)
+    except Exception as e2:
+        st.error(f"❌ A base não está no formato esperado: {e2}")
+        st.stop()
 
 TEM_CUSTO = bool(base_total["CUSTO_TOT"].sum() > 0)
+TEM_MO = ap_total is not None and len(ap_total) > 0
 
 # ---------- Unidades (coluna `unidade` do CSV) ----------
 st.sidebar.markdown("---")
@@ -2201,7 +2539,30 @@ if st.session_state.get("unidade_sel") not in lista_unidades:
 
 unidade_escolhida = st.sidebar.selectbox("Escolha a Unidade", lista_unidades, key="unidade_sel")
 base_perm = base_total[base_total["UNIDADE"].isin(unidades_ok)]
+# Apontamentos só das unidades liberadas (apontamentos sem OS correspondente nunca entram nos painéis)
+ap_perm = ap_total[ap_total["UNIDADE"].isin(unidades_ok)] if TEM_MO else None
 st.sidebar.caption(f"Fonte: {origem_base} · {len(base_total):,} OS na base".replace(",", "."))
+if TEM_MO:
+    st.sidebar.caption(f"Mão de obra: {origem_mo} · {len(ap_perm):,} apontamentos nas unidades liberadas".replace(",", "."))
+
+if acesso_total and TEM_MO:
+    _q = qualidade_integracao(len(df_bruto_mo), ap_total, base_total)
+    with st.sidebar.expander("🔗 Integração das bases"):
+        st.markdown(
+            f"- **OS:** {_fmt_int(len(df_bruto))} linhas · lida em {quando_os:%d/%m %H:%M}\n"
+            f"- **Mão de obra:** {_fmt_int(_q['linhas_mo'])} linhas · lida em {quando_mo:%d/%m %H:%M}\n"
+            f"- **Ligação** (idOrdemServico): {_fmt_int(_q['os_com_mo'])} de {_fmt_int(_q['os_total'])} OS têm apontamento; "
+            f"{_fmt_int(_q['conc_sem_mo'])} de {_fmt_int(_q['conc'])} concluídas estão sem mão de obra")
+        if _q["orfaos"]:
+            st.warning(f"{_fmt_int(_q['orfaos'])} apontamentos ({_fmt_int(_q['os_orfas'])} OS) não têm OS na base de OS "
+                       "e ficam fora dos painéis. Confira se as duas exportações são da mesma data.")
+        if _q["anomalos"]:
+            st.warning(f"{_fmt_int(_q['anomalos'])} apontamentos acima de {LIMITE_MIN_APONTAMENTO // 60} h seguidas "
+                       f"(≈ {_fmt_horas(_q['h_desc'])}) foram desconsiderados do total de horas.")
+        if _q["andamento"]:
+            st.caption(f"{_fmt_int(_q['andamento'])} apontamentos sem término (em andamento) contam 0 h.")
+        if _q["descartados"]:
+            st.caption(f"{_fmt_int(_q['descartados'])} linhas descartadas (duplicadas ou sem id da OS).")
 
 # ==========================================
 # CORPO PRINCIPAL DO APLICATIVO
@@ -2327,6 +2688,20 @@ def _trocar_eixo_cb():
     _nova_geracao_top10()
 
 
+def barras_valores(serie, key, cor, fmt_fn, altura=340):
+    """Ranking horizontal a partir de uma Series já agregada (índice = rótulo, valor = métrica)."""
+    t = serie.dropna().reset_index()
+    t.columns = ["Item", "Valor"]
+    t["Rotulo"] = t["Item"].map(lambda x: abreviar(x, 40))
+    t["Texto"] = t["Valor"].map(fmt_fn)
+    fig = px.bar(t, x="Valor", y="Rotulo", orientation="h", text="Texto")
+    fig.update_traces(marker_color=cor, textposition="outside", cliponaxis=False)
+    estilizar(fig, altura, legenda=False)
+    fig.update_yaxes(categoryorder="total ascending", title_text="")
+    fig.update_xaxes(visible=False)
+    mostrar(fig, key=key)
+
+
 def barras_top(serie, titulo_key, cor, n=8, altura=320, texto_fn=None):
     """Ranking horizontal simples (top n) de uma coluna categórica."""
     s = serie.dropna().astype(str)
@@ -2357,6 +2732,7 @@ if st.session_state.aba_ativa == "dash":
 
     hoje = pd.Timestamp.today().normalize()
     fmt_int = _fmt_int
+    ap_d = ap_perm[ap_perm["ID"].isin(d["ID"])] if TEM_MO else None   # apontamentos das OS filtradas
 
     # ---------- Faixa executiva ----------
     if d["ABERTO EM"].notna().any():
@@ -2434,6 +2810,13 @@ if st.session_state.aba_ativa == "dash":
     for col, html in zip(k2, cards2):
         with col:
             st.markdown(html, unsafe_allow_html=True)
+
+    # Terceira linha: mão de obra (2ª base ligada pelo id da OS)
+    if TEM_MO:
+        st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+        for col, html in zip(st.columns(4), cards_mao_de_obra(d)):
+            with col:
+                st.markdown(html, unsafe_allow_html=True)
 
     # ---------- Destaques automáticos ----------
     dimensoes = {"Plano de manutenção": "PLANO DE MANUTENÇÃO", "Categoria (NLP)": "CATEGORIA_NLP",
@@ -2682,6 +3065,68 @@ if st.session_state.aba_ativa == "dash":
             mostrar(fig_cc, key="dash_custo_cat")
 
     # =================================================================
+    # 6b) MÃO DE OBRA (2ª base: MaoDeObra.csv, ligada pelo id da OS)
+    # =================================================================
+    if TEM_MO:
+        secao("👷 Mão de obra")
+        if ap_d is None or ap_d.empty or ap_d["HORAS"].sum() == 0:
+            st.info("Nenhum apontamento de mão de obra para as OS e filtros selecionados.")
+        else:
+            n_anom = int(ap_d["AP_ANOMALO"].sum())
+            if n_anom:
+                h_desc = ap_d.loc[ap_d["AP_ANOMALO"], "MINUTOS"].sum() / 60
+                st.caption(f"ℹ️ {n_anom} apontamento(s) acima de {LIMITE_MIN_APONTAMENTO // 60} h seguidas "
+                           f"(≈ {_fmt_horas(h_desc)}) foram desconsiderados — provavelmente ficaram abertos no sistema.")
+
+            m1, m2 = st.columns([2, 1])
+            with m1:
+                titulo_grafico("Horas por mês e tipo de manutenção", "Horas apontadas no mês de início do apontamento")
+                hm = (ap_d.dropna(subset=["MES_REF"]).groupby(["MES_REF", "TIPO DE MANUTENÇÃO"])["HORAS"]
+                      .sum().reset_index())
+                fig_hm2 = px.bar(hm, x="MES_REF", y="HORAS", color="TIPO DE MANUTENÇÃO",
+                                 color_discrete_sequence=px.colors.qualitative.Set2)
+                estilizar(fig_hm2, 360)
+                fig_hm2.update_layout(barmode="stack")
+                fig_hm2.update_xaxes(tickformat="%m/%Y", title_text="")
+                fig_hm2.update_yaxes(title_text="Horas")
+                mostrar(fig_hm2, key="dash_mo_mes")
+            with m2:
+                titulo_grafico("Horas por manutentor", "Top 10 · soma dos apontamentos")
+                barras_valores(ap_d.groupby("MANUTENTOR")["HORAS"].sum().sort_values(ascending=False).head(10),
+                               "dash_mo_manutentor", PALETA["teal"], _fmt_horas, altura=360)
+
+            m3, m4 = st.columns(2)
+            with m3:
+                titulo_grafico("Horas por categoria (NLP)", "Onde a equipe gasta mais tempo")
+                barras_valores(ap_d.groupby("CATEGORIA_NLP")["HORAS"].sum().sort_values(ascending=False).head(8),
+                               "dash_mo_categoria", PALETA["azul_claro"], _fmt_horas)
+            with m4:
+                if unidade_escolhida == VISAO_GERAL:
+                    titulo_grafico("Horas por unidade", "Soma dos apontamentos nas OS de cada unidade")
+                    barras_valores(ap_d.groupby("UNIDADE")["HORAS"].sum().sort_values(ascending=False).head(10),
+                                   "dash_mo_unidade", PALETA["roxo"], _fmt_horas)
+                else:
+                    titulo_grafico("Esforço médio por tipo de manutenção", "Horas médias por OS (só OS com apontamento)")
+                    d_com = d[d["MO_APONTAMENTOS"] > 0]
+                    barras_valores(d_com.groupby("TIPO DE MANUTENÇÃO")["MO_HORAS"].mean().sort_values(ascending=False),
+                                   "dash_mo_tipo", PALETA["roxo"], lambda h: _fmt_horas(h, 1))
+
+            with st.expander("👷 Detalhar por manutentor", expanded=False):
+                tb = (ap_d.groupby("MANUTENTOR")
+                      .agg(Apontamentos=("ID", "size"), OS=("ID", "nunique"), Horas=("HORAS", "sum"),
+                           Unidades=("UNIDADE", "nunique"))
+                      .sort_values("Horas", ascending=False).reset_index()
+                      .rename(columns={"MANUTENTOR": "Manutentor"}))
+                tb["Horas por OS"] = (tb["Horas"] / tb["OS"]).round(1)
+                tb["Horas"] = tb["Horas"].round(1)
+                st.dataframe(tb, use_container_width=True, hide_index=True)
+                cols_ap = [c for c in ["ID", "CÓDIGO", "UNIDADE", "TIPO DE MANUTENÇÃO", "CATEGORIA_NLP", "MANUTENTOR",
+                                       "INICIO", "TERMINO", "MINUTOS", "HORAS", "AP_ANOMALO"] if c in ap_d.columns]
+                st.download_button("⬇️ Baixar apontamentos (CSV)",
+                                   ap_d[cols_ap].to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+                                   file_name="apontamentos_mao_de_obra.csv", mime="text/csv", key="dash_mo_download")
+
+    # =================================================================
     # 7) PADRÕES E DESEMPENHO
     # =================================================================
     secao("🔬 Padrões e desempenho")
@@ -2767,6 +3212,8 @@ if st.session_state.aba_ativa == "dash":
         visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Pendentes / Abertas", "Canceladas"]
         if TEM_CUSTO:
             visoes.append("Custos (comparativo)")
+        if TEM_MO:
+            visoes += ["Mão de obra (horas por OS)", "Concluídas sem mão de obra"]
         visao = st.radio("Visão", visoes, horizontal=True, key="visao_detalhe")
         base_det = d
         cols_sel = _colunas_exibicao(d)
@@ -2787,9 +3234,21 @@ if st.session_state.aba_ativa == "dash":
             cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "CANCELADO EM", col_tipo_servico, "SOLICITANTE", coluna_comentario]
         elif visao.startswith("Custos"):
             cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "CUSTO_MAT", "CUSTO_MOE", "CUSTO_TOT"]
+        elif visao.startswith("Mão de obra"):
+            base_det = d[d["MO_APONTAMENTOS"] > 0].sort_values("MO_HORAS", ascending=False)
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "FINALIZAÇÃO", "STATUS", col_tipo_servico,
+                        "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES", "MO_HORAS", "MO_MANUTENTORES"]
+        elif visao.startswith("Concluídas sem"):
+            base_det = d[(d["STATUS_GRUPO"] == "Concluídas") & (d["MO_APONTAMENTOS"] == 0)].sort_values(
+                "FINALIZAÇÃO", ascending=False)
+            cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "FINALIZAÇÃO", "STATUS", col_tipo_servico,
+                        "PLANO DE MANUTENÇÃO", coluna_comentario]
         cols_sel = [c for c in cols_sel if c in base_det.columns]
         st.caption(f"{len(base_det):,} OS".replace(",", "."))
-        st.dataframe(base_det[cols_sel], use_container_width=True, hide_index=True)
+        exib = base_det[cols_sel].copy()
+        if "MO_HORAS" in exib.columns:
+            exib["MO_HORAS"] = exib["MO_HORAS"].round(2)
+        st.dataframe(exib, use_container_width=True, hide_index=True)
         st.download_button("⬇️ Baixar OS filtradas (CSV no mesmo formato da base)",
                            exportar_formato_csv(base_det), file_name="OrdemServico_filtrado.csv",
                            mime="text/csv", key="dash_download")
@@ -2798,7 +3257,7 @@ elif st.session_state.aba_ativa == "busca":
     st.subheader("🔍 Pesquisa Textual & Geração de Relatórios por IA")
 
     termo_pesquisa = st.text_input(
-        "Digite um termo para pesquisar nas observações, planos, sintomas, causas, soluções e unidades "
+        "Digite um termo para pesquisar nas observações, planos, sintomas, causas, soluções, unidades e manutentores "
         "(ex: ar condicionado, vazamento, bomba, piscina):",
         key="termo_pesquisa"
     )
@@ -2958,7 +3417,8 @@ elif st.session_state.aba_ativa == "chat":
         with st.spinner("Pesquisando na base e analisando..."):
             resposta, evidencia, resumo_busca = responder_pergunta_livre_com_todo_arquivo(
                 pergunta.strip(), base_chat, groq_api_key_input,
-                historico=historico_anterior, termo_busca=None
+                historico=historico_anterior, termo_busca=None,
+                df_ap=(ap_perm[ap_perm["ID"].isin(base_chat["ID"])] if TEM_MO else None)
             )
         st.session_state.mensagens_chat.append(
             {"role": "assistant", "content": resposta, "evidencia": evidencia, "busca": resumo_busca}
