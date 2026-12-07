@@ -1561,20 +1561,6 @@ def _aplicar_filtro(d: pd.DataFrame, f: dict) -> pd.DataFrame:
 
 
 def _colunas_exibicao(d: pd.DataFrame) -> list:
-    base = ["CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA", "FINALIZAÇÃO", "STATUS", "TIPO DE MANUTENÇÃO",
-            "PRIORIDADE", "TIPO DE FALHA", "PLANO DE MANUTENÇÃO", "CATEGORIA_NLP", "SINTOMA",
-            "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA", "SOLICITANTE"]
-    if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
-        base.append("CUSTO_TOT")
-    if "MO_HORAS" in d.columns and d["MO_HORAS"].sum() > 0:
-        base += ["MO_HORAS", "MO_MANUTENTORES"]
-    return [c for c in base if c in d.columns]
-
-
-def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
-    """Colunas mostradas à IA do chat: as da tabela do painel + os dados cruzados da solicitação (SS_*)."""
-    
-def _colunas_exibicao(d: pd.DataFrame) -> list:
     base = [
         "CÓDIGO",
         "UNIDADE",
@@ -1606,6 +1592,18 @@ def _colunas_exibicao(d: pd.DataFrame) -> list:
         base.append("MO_HORAS")
 
     return list(dict.fromkeys(c for c in base if c in d.columns))
+
+
+def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
+    """Colunas mostradas à IA do chat: as da tabela do painel + os dados cruzados da solicitação (SS_*)."""
+    cols = _colunas_exibicao(d)
+    extras = [c for c in COLUNAS_SS_NA_OS if c in d.columns and c != "SS_QTD"]
+    # só inclui as SS_* quando há OS originadas de solicitação (evita colunas vazias no prompt)
+    if "SS_QTD" in d.columns and (d["SS_QTD"] > 0).any():
+        cols += extras
+    cols = list(dict.fromkeys(c for c in cols if c in d.columns))
+    # nunca devolve lista vazia (evita erro de indexação)
+    return cols or [c for c in d.columns if c not in ("TEXTO_COMPLETO",)][:12]
 
 
 
