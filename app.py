@@ -32,6 +32,7 @@ import hmac
 import hashlib
 import secrets as _pysecrets
 import re
+import time
 import json
 import base64
 import unicodedata
@@ -1395,7 +1396,7 @@ def descrever_esquema(d: pd.DataFrame) -> str:
     return "\n".join(linhas)
 
 
-def montar_estatisticas_globais(d: pd.DataFrame, ap=None) -> str:
+def montar_estatisticas_globais(d: pd.DataFrame, ap=None, topo: int = 10) -> str:
     partes = [f"Total de registros: {len(d)}"]
 
     if "ABERTO EM" in d.columns and d["ABERTO EM"].notna().any():
@@ -1408,7 +1409,7 @@ def montar_estatisticas_globais(d: pd.DataFrame, ap=None) -> str:
                         ("Soluções", "SOLUÇÃO DO DEFEITO"), ("Planos de manutenção", "PLANO DE MANUTENÇÃO"),
                         ("Solicitantes", "SOLICITANTE")]:
         if col in d.columns:
-            r = d[col].value_counts().head(10).to_dict()
+            r = d[col].value_counts().head(topo).to_dict()
             if r:
                 partes.append(f"Top {rotulo}: {r}")
 
@@ -1423,7 +1424,7 @@ def montar_estatisticas_globais(d: pd.DataFrame, ap=None) -> str:
     if "TEMPO_RESOLUCAO_DIAS" in d.columns and d["TEMPO_RESOLUCAO_DIAS"].notna().any():
         partes.append(f"Tempo médio de resolução (abertura→finalização): {d['TEMPO_RESOLUCAO_DIAS'].mean():.1f} dias")
     if "ANO_MES" in d.columns:
-        partes.append(f"OS por mês: {d['ANO_MES'].value_counts().sort_index().to_dict()}")
+        partes.append(f"OS por mês: {d['ANO_MES'].value_counts().sort_index().tail(24).to_dict()}")
 
     if "MO_HORAS" in d.columns and d["MO_HORAS"].sum() > 0:
         com = d["MO_APONTAMENTOS"] > 0
@@ -1432,11 +1433,11 @@ def montar_estatisticas_globais(d: pd.DataFrame, ap=None) -> str:
         for rotulo, col in [("Horas de mão de obra por unidade", "UNIDADE"),
                             ("Horas de mão de obra por categoria", "CATEGORIA_NLP"),
                             ("Horas de mão de obra por tipo de manutenção", "TIPO DE MANUTENÇÃO")]:
-            r = d.groupby(col)["MO_HORAS"].sum().sort_values(ascending=False).head(10).round(1)
+            r = d.groupby(col)["MO_HORAS"].sum().sort_values(ascending=False).head(topo).round(1)
             partes.append(f"{rotulo}: {r.to_dict()}")
         if ap is not None and len(ap):
             top = (ap.groupby("MANUTENTOR").agg(horas=("HORAS", "sum"), n_os=("ID", "nunique"))
-                   .sort_values("horas", ascending=False).head(15))
+                   .sort_values("horas", ascending=False).head(topo + 5))
             partes.append("Horas por manutentor (exato, por apontamento): "
                           + str({k: f"{v['horas']:.1f} h em {v['n_os']} OS" for k, v in top.iterrows()}))
 
@@ -1446,7 +1447,7 @@ def montar_estatisticas_globais(d: pd.DataFrame, ap=None) -> str:
                       f"({com.mean() * 100:.1f}%); as demais (planos, checklists, roteiros) não têm SS")
         for rotulo, col in [("Solicitantes das SS (nº de OS)", "SS_SOLICITANTE"), ("Status das SS (nº de OS)", "SS_STATUS"),
                             ("Locais mais citados nas SS (nº de OS)", "SS_LOCAL")]:
-            r = d.loc[com, col].value_counts().head(10).to_dict()
+            r = d.loc[com, col].value_counts().head(topo).to_dict()
             if r:
                 partes.append(f"{rotulo}: {r}")
         if d["SS_DIAS_ATE_ABERTURA"].notna().any():
@@ -1509,6 +1510,7 @@ Regras:
 - metrica: contagem, soma, media, max ou min; se não for contagem, informe coluna_metrica numérica ({', '.join(metricas) or 'nenhuma disponível'}).
 - agrupar_por: no máximo 2 colunas (ANO_MES para evolução mensal, STATUS_GRUPO, CATEGORIA_NLP, UNIDADE, TIPO DE MANUTENÇÃO, PLANO DE MANUTENÇÃO, SOLICITANTE etc.).
 - Mão de obra: MO_HORAS = horas totais apontadas na OS (soma de todos os manutentores); MO_MANUTENTORES = nomes de quem atuou; MO_QTD_MANUTENTORES e MO_APONTAMENTOS = quantidades. Perguntas sobre horas/esforço/produtividade: modo "agregar" com metrica soma ou media em MO_HORAS. Perguntas sobre um manutentor específico: busca_todas com o nome (minúsculo, sem acento), ex.: [["igor miranda"]].
+- Recorrência (mais recorrentes/repetidas/frequentes, top N): modo "agregar", metrica contagem, agrupar_por com a coluna mais adequada (SINTOMA, TIPO DE FALHA, CATEGORIA_NLP ou PLANO DE MANUTENÇÃO), limite = N (padrão 5).
 - Pergunta conceitual (sem dados): modo "agregar" com tudo vazio."""
 
     kwargs = dict(messages=[{"role": "user", "content": prompt}], model=modelo,
@@ -1811,7 +1813,7 @@ def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.Data
     try:
         d = preparar_df_chat(df)
         esquema = descrever_esquema(d)
-        stats_globais = montar_estatisticas_globais(d, df_ap)
+        stats_globais = montar_estatisticas_globais(d, df_ap, topo=5)
 
         plano = planejar_consulta(client, modelo, pergunta_usuario, esquema, historico)
 
@@ -1835,40 +1837,64 @@ def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.Data
 
     busca_aplicada = any(x.startswith("contém") for x in desc_filtros)
     filtros_txt = "; ".join(desc_filtros) if desc_filtros else "nenhum"
-    hist_txt = "\n".join(f"{m['role']}: {m['content'][:400]}" for m in (historico or [])[-4:])
 
-    # ---- Blocos de dados do prompt ----
-    bloco_busca = f"""=== BUSCA REALIZADA (mesma lógica da Pesquisa Textual) ===
+    # Orçamento (em caracteres) de cada bloco do prompt, por nível. O nível sobe se a Groq recusar por tamanho (413/ITPM).
+    ORCAMENTOS = [
+        dict(stats=3500, perfil=2500, dados=4500, hist=1200, linhas=10, campo=150, tabela=30),
+        dict(stats=1800, perfil=1300, dados=2500, hist=500, linhas=6, campo=100, tabela=15),
+        dict(stats=700, perfil=600, dados=1200, hist=0, linhas=3, campo=80, tabela=8),
+    ]
+
+    def _cortar(txt: str, limite: int) -> str:
+        """Corta o texto em fronteira de linha para caber no orçamento."""
+        txt = txt or ""
+        if len(txt) <= limite:
+            return txt
+        corte = txt[:limite]
+        if "\n" in corte:
+            corte = corte[:corte.rindex("\n")]
+        return corte + "\n(… resumo truncado por limite de tamanho)"
+
+    def _montar_prompt(nivel: int) -> str:
+        orc = ORCAMENTOS[nivel]
+        hist_txt = ""
+        if orc["hist"]:
+            hist_txt = _cortar("\n".join(f"{m['role']}: {m['content'][:300]}" for m in (historico or [])[-4:]), orc["hist"])
+        stats = stats_globais if nivel == 0 else montar_estatisticas_globais(d, df_ap, topo=3 if nivel == 1 else 2)
+
+        bloco_busca = f"""=== BUSCA REALIZADA (mesma lógica da Pesquisa Textual) ===
 Critérios: {filtros_txt}
 OS encontradas: {len(d_filtrado)}
 {('ATENÇÃO: ' + aviso) if aviso else ''}"""
 
-    bloco_perfil = ""
-    if busca_aplicada:
-        bloco_perfil = f"\n=== PERFIL DAS OS ENCONTRADAS ===\n{perfil_conjunto(d_filtrado)}\n"
+        bloco_perfil = ""
+        if busca_aplicada:
+            bloco_perfil = f"\n=== PERFIL DAS OS ENCONTRADAS ===\n{_cortar(perfil_conjunto(d_filtrado), orc['perfil'])}\n"
 
-    if modo == "listar":
-        bloco_dados = f"""=== REGISTROS (ordenados; o PRIMEIRO é o mais recente quando a ordem é decrescente) ===
-{registros_para_texto(tabela)}"""
-        regras_extra = """- Para "última/mais recente", baseie-se no PRIMEIRO registro: cite código da OS, datas, status, setor/máquina e o que foi feito (observações). Para "primeira", use a ordem crescente.
+        if modo == "listar":
+            reg = registros_para_texto(tabela.head(orc["linhas"]), limite_txt=orc["campo"])
+            bloco_dados = f"""=== REGISTROS (ordenados; o PRIMEIRO é o mais recente quando a ordem é decrescente) ===
+{_cortar(reg, orc['dados'])}"""
+            regras_extra = """- Para "última/mais recente", baseie-se no PRIMEIRO registro: cite código da OS, datas, status, setor/máquina e o que foi feito (observações). Para "primeira", use a ordem crescente.
 - Para perguntas analíticas (problemas recorrentes, causas, custos, tendência, recomendações), use o PERFIL DAS OS ENCONTRADAS e os registros, identifique padrões e dê recomendações práticas.
 - Mencione brevemente quantas OS foram encontradas no total."""
-    else:
-        amostra = buscar_linhas_relevantes(d_filtrado, pergunta_usuario, k=15)
-        amostra_txt = (registros_para_texto(amostra[_colunas_exibicao_chat(amostra)], limite_txt=250)
-                       if len(amostra) else "(nenhuma OS correspondente)")
-        bloco_dados = f"""=== RESULTADO EXATO DA CONSULTA (calculado com pandas; fonte mais confiável para números) ===
-{tabela.to_string(index=False)}
+        else:
+            amostra = buscar_linhas_relevantes(d_filtrado, pergunta_usuario, k=min(15, orc["linhas"]))
+            amostra_txt = (registros_para_texto(amostra[_colunas_exibicao_chat(amostra)], limite_txt=min(250, orc["campo"]))
+                           if len(amostra) else "(nenhuma OS correspondente)")
+            tab_txt = tabela.head(orc["tabela"]).to_string(index=False)
+            bloco_dados = f"""=== RESULTADO EXATO DA CONSULTA (calculado com pandas; fonte mais confiável para números) ===
+{_cortar(tab_txt, orc['dados'] // 2)}
 
 === OS MAIS RELEVANTES PARA A PERGUNTA ({len(amostra)} de {len(d_filtrado)}) ===
-{amostra_txt}"""
-        regras_extra = """- Use os números do "RESULTADO EXATO" para contagens, somas e médias; não recalcule nem invente valores.
+{_cortar(amostra_txt, orc['dados'] // 2)}"""
+            regras_extra = """- Use os números do "RESULTADO EXATO" para contagens, somas e médias; não recalcule nem invente valores.
 - Depois dos números, acrescente uma breve análise (o que chama atenção, possíveis causas, recomendação) quando fizer sentido."""
 
-    prompt = f"""Você é um analista sênior de gestão de manutenção. Responda SOMENTE com base nos dados abaixo.
+        return f"""Você é um analista sênior de gestão de manutenção. Responda SOMENTE com base nos dados abaixo.
 
 === ESTATÍSTICAS GLOBAIS DA BASE ===
-{stats_globais}
+{_cortar(stats, orc['stats'])}
 
 {bloco_busca}
 {bloco_perfil}
@@ -1891,17 +1917,26 @@ PERGUNTA: {pergunta_usuario}"""
                  if (busca_aplicada or modo == "listar") else tabela)
     resumo = f"{filtros_txt} → {len(d_filtrado)} OS" if desc_filtros else f"{len(d_filtrado)} OS"
 
-    try:
-        resp = client.chat.completions.create(
-            messages=[{"role": "user", "content": prompt}],
-            model=modelo,
-            temperature=0.15,
-            max_tokens=1000,
-        )
-        return resp.choices[0].message.content, evidencia, resumo
-    except Exception as e:
-        return f"❌ Erro ao responder pergunta: {e}", None, resumo
-
+    ultimo_erro = None
+    for nivel in range(len(ORCAMENTOS)):
+        try:
+            resp = client.chat.completions.create(
+                messages=[{"role": "user", "content": _montar_prompt(nivel)}],
+                model=modelo,
+                temperature=0.15,
+                max_tokens=1000,
+            )
+            return resp.choices[0].message.content, evidencia, resumo
+        except Exception as e:
+            ultimo_erro = e
+            msg = str(e).lower()
+            # 413 / limite de tokens por minuto: tenta de novo com um prompt menor
+            if (nivel < len(ORCAMENTOS) - 1
+                    and any(k in msg for k in ("413", "request too large", "rate_limit", "tokens per minute", "itpm"))):
+                time.sleep(2)
+                continue
+            break
+    return f"❌ Erro ao responder pergunta: {ultimo_erro}", None, resumo
 
 
 def extrair_dados_tabela_markdown(relatorio_texto: str):
@@ -3799,6 +3834,5 @@ elif st.session_state.aba_ativa == "chat":
             if ev is not None and len(ev) > 0:
                 with st.expander(f"📋 Ver as OS usadas nesta resposta ({len(ev)} exibidas)"):
                     st.dataframe(ev, use_container_width=True, hide_index=True)
-
 
 
