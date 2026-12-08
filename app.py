@@ -1369,11 +1369,11 @@ def preparar_df_chat(df: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
-def descrever_esquema(d: pd.DataFrame) -> str:
+def descrever_esquema(d: pd.DataFrame, ignorar=(), max_chars: int = 300) -> str:
     """Resumo das colunas (nome, tipo e valores possíveis) para a IA planejar a consulta."""
     linhas = []
     for col in d.columns:
-        if col in COLUNAS_OCULTAS_IA or col.startswith("CUSTO") and d[col].sum() == 0:
+        if col in ignorar or col in COLUNAS_OCULTAS_IA or col.startswith("CUSTO") and d[col].sum() == 0:
             continue
         serie = d[col]
         if pd.api.types.is_datetime64_any_dtype(serie):
@@ -1392,8 +1392,80 @@ def descrever_esquema(d: pd.DataFrame) -> str:
                 exemplo = "valores: " + ", ".join(map(str, serie.dropna().unique()[:25]))
             else:
                 exemplo = f"{nun} valores distintos, ex.: " + ", ".join(map(str, serie.dropna().unique()[:3]))
-        linhas.append(f"- {col} ({tipo}): {str(exemplo)[:300]}")
+        linhas.append(f"- {col} ({tipo}): {str(exemplo)[:max_chars]}")
     return "\n".join(linhas)
+
+
+FONTES_CHAT_ROTULO = {"os": "OS", "mao_de_obra": "apontamentos", "solicitacoes": "solicitações"}
+FONTES_CHAT_DESC = {
+    "os": "ordens de serviço (1 linha por OS; já traz o resumo da solicitação SS_* e da mão de obra MO_*)",
+    "mao_de_obra": "apontamentos de mão de obra (1 linha por apontamento de manutentor; dados da OS cruzados pela chave idOrdemServico)",
+    "solicitacoes": "solicitações de serviço (1 linha por SS; dados da OS cruzados pela chave idOrdemServico)",
+}
+_OCULTAS_FONTE = {
+    "mao_de_obra": {"MINUTOS", "MINUTOS_VALIDOS", "ID_APONT", "MES_REF", "AP_EM_ANDAMENTO", "VINCULADA"},
+    "solicitacoes": {"ID_SS", "VINCULADA"},
+}
+
+
+def _anexar_dados_os(base: pd.DataFrame, d: pd.DataFrame, extras: list) -> pd.DataFrame:
+    """Traz para a tabela de apontamentos/solicitações colunas da OS (chave ID), sem duplicar linhas."""
+    cols = ["ID"] + [c for c in extras if c in d.columns and c not in base.columns]
+    if len(cols) == 1:
+        return base
+    return base.merge(d.drop_duplicates("ID")[cols], on="ID", how="left")
+
+
+def montar_fontes_chat(d: pd.DataFrame, df_ap=None, df_ss=None) -> dict:
+    """Tabelas que o chat pode consultar, já CRUZADAS com os dados da OS:
+    • os            : 1 linha por OS (com SS_* e MO_* agregados)
+    • mao_de_obra   : 1 linha por apontamento (manutentor, horas) + dados da OS e da solicitação
+    • solicitacoes  : 1 linha por solicitação (solicitante, equipamento/local) + dados da OS e da mão de obra"""
+    fontes = {"os": d}
+
+    if df_ap is not None and len(df_ap):
+        ap = _anexar_dados_os(df_ap.copy(), d, [
+            "SINTOMA", "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA", "SOLICITANTE",
+            "EXEC. PREVISTA", "ATRASADA", "TEMPO_RESOLUCAO_DIAS", "CUSTO_TOT", "SS_LOCAL", "SS_SOLICITANTE",
+            "SS_CODIGO", "TEXTO_COMPLETO"])
+        ap["ANO_MES"] = ap["INICIO"].dt.strftime("%Y-%m")          # nesta fonte o mês é o do apontamento
+        if "TEXTO_COMPLETO" in ap.columns:
+            ap["TEXTO_COMPLETO"] = (ap["TEXTO_COMPLETO"].fillna("") + " " + ap["MANUTENTOR"].fillna("").map(_norm))
+        else:
+            ap["TEXTO_COMPLETO"] = ap["MANUTENTOR"].fillna("").map(_norm)
+        fontes["mao_de_obra"] = ap
+
+    if df_ss is not None and len(df_ss):
+        ss = _anexar_dados_os(df_ss.copy(), d, [
+            "SINTOMA", "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA", "EXEC. PREVISTA",
+            "ATRASADA", "TEMPO_RESOLUCAO_DIAS", "CUSTO_TOT", "MO_HORAS", "MO_MANUTENTORES",
+            "SS_DIAS_ATE_ABERTURA", "SS_DIAS_ATE_FINALIZACAO", "TEXTO_COMPLETO"])
+        ss["ANO_MES"] = ss["DATA_SS"].dt.strftime("%Y-%m")         # nesta fonte o mês é o da solicitação
+        txt = pd.Series("", index=ss.index)
+        for c in ["STATUS_SS", "SINTOMA_SS", "OBSERVACAO_SS", "TIPO_MANUT_SS", "LOCAL_SS", "SOLICITANTE_SS", "TIPO_FALHA_SS"]:
+            if c in ss.columns:
+                txt = txt + " " + ss[c].fillna("").astype(str)
+        if "TEXTO_COMPLETO" in ss.columns:
+            txt = txt + " " + ss["TEXTO_COMPLETO"].fillna("")
+        ss["TEXTO_COMPLETO"] = txt.map(_norm)
+        fontes["solicitacoes"] = ss
+    return fontes
+
+
+def descrever_esquemas(d: pd.DataFrame, fontes: dict) -> str:
+    """Esquema da tabela de OS (completo) + das demais fontes (só as colunas próprias, para poupar tokens)."""
+    partes = [descrever_esquema(d)]
+    for nome, tab in fontes.items():
+        if nome == "os":
+            continue
+        comuns = [c for c in tab.columns if c in d.columns]
+        ignorar = set(comuns) | _OCULTAS_FONTE.get(nome, set())
+        visiveis = [c for c in comuns if c not in COLUNAS_OCULTAS_IA]
+        partes.append(
+            f"\n=== FONTE {nome}: {FONTES_CHAT_DESC[nome]} ===\n"
+            f"Colunas próprias desta fonte:\n{descrever_esquema(tab, ignorar=ignorar, max_chars=160)}\n"
+            f"Também tem, com os mesmos valores das OS: {', '.join(visiveis)}")
+    return "\n".join(partes)
 
 
 def montar_estatisticas_globais(d: pd.DataFrame, ap=None, topo: int = 10) -> str:
@@ -1473,7 +1545,14 @@ def planejar_consulta(client, modelo, pergunta, esquema, historico) -> dict:
     hist_txt = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in (historico or [])[-4:])
     metricas = [c for c in ("TEMPO_DIAS", "TEMPO_RESOLUCAO_DIAS", "DIAS_ATRASO", "IDADE_DIAS",
                             "CUSTO_TOT", "CUSTO_MAT", "CUSTO_MOE",
-                            "MO_HORAS", "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES") if f"- {c} (" in esquema]
+                            "MO_HORAS", "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES", "HORAS") if f"- {c} (" in esquema]
+    regras_fontes = ""
+    if "=== FONTE " in esquema:
+        regras_fontes = """
+- FONTES: o campo "fonte" escolhe a tabela consultada. "os" (padrão): 1 linha por OS; já traz o resumo dos outros bancos (SS_* = solicitação que originou a OS; MO_HORAS e MO_MANUTENTORES = mão de obra total da OS). "mao_de_obra": 1 linha por APONTAMENTO de manutentor (use para horas, produtividade, quem atuou em quê, manutentor x unidade/categoria/tipo; a coluna de horas é HORAS). "solicitacoes": 1 linha por SOLICITAÇÃO (use para volume de pedidos, solicitantes, equipamento/local = LOCAL_SS, sintomas, recorrência por equipamento, tempo da solicitação até a OS). Escolha a fonte cuja unidade de contagem responde à pergunta; na dúvida, use "os".
+- Em "mao_de_obra" e "solicitacoes", metrica "contagem" conta apontamentos/solicitações; para contar OS DISTINTAS use metrica "contagem_os". Horas: metrica "soma" com coluna_metrica "HORAS" (fonte mao_de_obra).
+- Para CRUZAR bancos, use agrupar_por com colunas dos dois lados na mesma fonte (ex.: fonte mao_de_obra com agrupar_por ["MANUTENTOR","CATEGORIA_NLP"]; fonte solicitacoes com agrupar_por ["UNIDADE","LOCAL_SS"]). Filtros e busca_todas também enxergam os dados da OS em qualquer fonte.
+- O equipamento/local só existe na solicitação (LOCAL_SS / SS_LOCAL). Recorrência por equipamento: fonte "solicitacoes", agrupar_por ["LOCAL_SS"] (ou ["UNIDADE","LOCAL_SS"]), metrica contagem."""
     prompt = f"""Hoje é {pd.Timestamp.today():%d/%m/%Y}.
 Você converte perguntas sobre uma base de Ordens de Serviço (OS) de manutenção das unidades do Senac em um plano de consulta JSON.
 
@@ -1488,6 +1567,7 @@ PERGUNTA ATUAL: {pergunta}
 Responda APENAS com JSON neste formato (use somente colunas listadas acima):
 {{
   "modo": "listar",
+  "fonte": "os",
   "busca_todas": [["ar condicionado", "ar-condicionado", "split"], ["hotel"]],
   "filtros": [{{"coluna": "STATUS_GRUPO", "op": "igual", "valor": "Concluídas"}}],
   "ordenar_por": "FINALIZAÇÃO",
@@ -1510,8 +1590,8 @@ Regras:
 - metrica: contagem, soma, media, max ou min; se não for contagem, informe coluna_metrica numérica ({', '.join(metricas) or 'nenhuma disponível'}).
 - agrupar_por: no máximo 2 colunas (ANO_MES para evolução mensal, STATUS_GRUPO, CATEGORIA_NLP, UNIDADE, TIPO DE MANUTENÇÃO, PLANO DE MANUTENÇÃO, SOLICITANTE etc.).
 - Mão de obra: MO_HORAS = horas totais apontadas na OS (soma de todos os manutentores); MO_MANUTENTORES = nomes de quem atuou; MO_QTD_MANUTENTORES e MO_APONTAMENTOS = quantidades. Perguntas sobre horas/esforço/produtividade: modo "agregar" com metrica soma ou media em MO_HORAS. Perguntas sobre um manutentor específico: busca_todas com o nome (minúsculo, sem acento), ex.: [["igor miranda"]].
-- Recorrência (mais recorrentes/repetidas/frequentes, top N): modo "agregar", metrica contagem, agrupar_por com a coluna mais adequada (SINTOMA, TIPO DE FALHA, CATEGORIA_NLP ou PLANO DE MANUTENÇÃO), limite = N (padrão 5).
-- Pergunta conceitual (sem dados): modo "agregar" com tudo vazio."""
+- Recorrência (mais recorrentes/repetidas/frequentes, top N): modo "agregar", metrica contagem, agrupar_por com a coluna mais adequada (SINTOMA, TIPO DE FALHA, CATEGORIA_NLP ou PLANO DE MANUTENÇÃO; para equipamento/local use a fonte solicitacoes com LOCAL_SS, quando existir), limite = N (padrão 5).
+- Pergunta conceitual (sem dados): modo "agregar" com tudo vazio.{regras_fontes}"""
 
     kwargs = dict(messages=[{"role": "user", "content": prompt}], model=modelo,
                   temperature=0.0, max_tokens=600)
@@ -1598,6 +1678,14 @@ def _colunas_exibicao(d: pd.DataFrame) -> list:
 
 def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
     """Colunas mostradas à IA do chat: as da tabela do painel + os dados cruzados da solicitação (SS_*)."""
+    if "MANUTENTOR" in d.columns and "HORAS" in d.columns:            # fonte: mão de obra
+        base = ["CÓDIGO", "UNIDADE", "MANUTENTOR", "INICIO", "TERMINO", "HORAS", "STATUS", "TIPO DE MANUTENÇÃO",
+                "CATEGORIA_NLP", "SINTOMA", "SS_LOCAL"]
+        return [c for c in dict.fromkeys(base) if c in d.columns]
+    if "ID_SS" in d.columns:                                          # fonte: solicitações
+        base = ["CODIGO_SS", "DATA_SS", "STATUS_SS", "SOLICITANTE_SS", "LOCAL_SS", "SINTOMA_SS", "PRIORIDADE_SS",
+                "OBSERVACAO_SS", "CÓDIGO", "UNIDADE", "STATUS", "FINALIZAÇÃO", "MO_MANUTENTORES"]
+        return [c for c in dict.fromkeys(base) if c in d.columns]
     cols = _colunas_exibicao(d)
     extras = [c for c in COLUNAS_SS_NA_OS if c in d.columns and c != "SS_QTD"]
     # só inclui as SS_* quando há OS originadas de solicitação (evita colunas vazias no prompt)
@@ -1691,12 +1779,52 @@ def perfil_conjunto(d: pd.DataFrame) -> str:
     return "\n".join(p)
 
 
+def perfil_fonte(d: pd.DataFrame) -> str:
+    """Perfil do conjunto encontrado, conforme a fonte consultada (OS, apontamentos ou solicitações)."""
+    if d.empty:
+        return "(nenhum registro)"
+    if "MANUTENTOR" in d.columns and "HORAS" in d.columns:            # fonte: mão de obra
+        p = [f"Apontamentos: {len(d)} em {d['ID'].nunique()} OS distintas; horas totais: {d['HORAS'].sum():.1f} h"]
+        top = (d.groupby("MANUTENTOR").agg(horas=("HORAS", "sum"), n_os=("ID", "nunique"))
+               .sort_values("horas", ascending=False).head(8))
+        p.append("Manutentores (horas / nº de OS): " + "; ".join(f"{k}: {v['horas']:.1f} h / {int(v['n_os'])} OS"
+                                                                for k, v in top.iterrows()))
+        for rotulo, col in [("unidade", "UNIDADE"), ("categoria", "CATEGORIA_NLP"), ("tipo de manutenção", "TIPO DE MANUTENÇÃO")]:
+            if col in d.columns:
+                r = d.groupby(col)["HORAS"].sum().sort_values(ascending=False).head(8).round(1)
+                if len(r):
+                    p.append(f"Horas por {rotulo}: {r.to_dict()}")
+        if "ANO_MES" in d.columns:
+            p.append(f"Horas por mês do apontamento: {d.groupby('ANO_MES')['HORAS'].sum().round(1).tail(18).to_dict()}")
+        return "\n".join(p)
+    if "ID_SS" in d.columns:                                          # fonte: solicitações
+        vinc = int(d["VINCULADA"].sum()) if "VINCULADA" in d.columns else None
+        p = [f"Solicitações: {len(d)}" + (f" (com OS vinculada: {vinc})" if vinc is not None else "")]
+        for rotulo, col in [("Solicitantes", "SOLICITANTE_SS"), ("Locais/equipamentos", "LOCAL_SS"),
+                            ("Sintomas", "SINTOMA_SS"), ("Status da SS", "STATUS_SS"), ("Unidades", "UNIDADE"),
+                            ("Categorias da OS", "CATEGORIA_NLP")]:
+            if col in d.columns:
+                vc = d[col].dropna().value_counts().head(8)
+                if len(vc):
+                    p.append(f"{rotulo} (mais frequentes): {vc.to_dict()}")
+        if "ANO_MES" in d.columns:
+            p.append(f"Solicitações por mês: {d['ANO_MES'].value_counts().sort_index().tail(18).to_dict()}")
+        if "SS_DIAS_ATE_FINALIZACAO" in d.columns and d["SS_DIAS_ATE_FINALIZACAO"].notna().any():
+            p.append(f"Dias médios da solicitação até a finalização da OS: {d['SS_DIAS_ATE_FINALIZACAO'].mean():.1f}")
+        return "\n".join(p)
+    return perfil_conjunto(d)
+
+
 COLUNAS_DATA_PADRAO = ["FINALIZAÇÃO", "ABERTO EM", "EXEC. PREVISTA"]
 
-def executar_plano(d: pd.DataFrame, plano: dict):
+def executar_plano(d: pd.DataFrame, plano: dict, fontes=None):
     """Executa o plano com pandas. Retorna (df_filtrado, tabela_resultado, descricao, modo, aviso)."""
     desc, aviso = [], ""
     modo = plano.get("modo") if plano.get("modo") in ("listar", "agregar") else "agregar"
+    fonte = plano.get("fonte") if plano.get("fonte") in (fontes or {}) else "os"
+    if fonte != "os":
+        d = fontes[fonte]
+        desc.append(f"fonte: {FONTES_CHAT_ROTULO.get(fonte, fonte)}")
 
     # ---- 1) Busca de texto: conceitos em E, sinônimos em OU (sem acentos) ----
     grupos = plano.get("busca_todas") or []
@@ -1751,7 +1879,9 @@ def executar_plano(d: pd.DataFrame, plano: dict):
     # ---- 3a) Modo LISTAR: registros ordenados por data ----
     if modo == "listar":
         col_ord = plano.get("ordenar_por")
-        candidatas = ([col_ord] if col_ord in d.columns else []) + [c for c in COLUNAS_DATA_PADRAO if c in d.columns]
+        prefixo = {"mao_de_obra": ["INICIO"], "solicitacoes": ["DATA_SS"]}.get(fonte, [])
+        candidatas = ([col_ord] if col_ord in d.columns else []) + [c for c in prefixo if c in d.columns] \
+            + [c for c in COLUNAS_DATA_PADRAO if c in d.columns]
         col_ord = next((c for c in candidatas
                         if pd.api.types.is_datetime64_any_dtype(d[c]) and d[c].notna().any()), None)
         if col_ord:
@@ -1765,7 +1895,13 @@ def executar_plano(d: pd.DataFrame, plano: dict):
     colm = plano.get("coluna_metrica")
     grupos_col = [g for g in (plano.get("agrupar_por") or []) if g in d.columns][:2]
 
-    if metrica != "contagem" and colm in d.columns:
+    if metrica == "contagem_os" and "ID" in d.columns:
+        if grupos_col:
+            res = (d.groupby(grupos_col)["ID"].nunique().reset_index(name="QUANTIDADE_OS")
+                   .sort_values("QUANTIDADE_OS", ascending=ascendente))
+        else:
+            res = pd.DataFrame({"QUANTIDADE_OS": [d["ID"].nunique()]})
+    elif metrica != "contagem" and colm in d.columns:
         d[colm] = pd.to_numeric(d[colm], errors="coerce")
         func = {"soma": "sum", "media": "mean", "max": "max", "min": "min"}.get(metrica, "sum")
         if grupos_col:
@@ -1798,7 +1934,7 @@ def buscar_linhas_relevantes(d: pd.DataFrame, pergunta: str, k: int = 15) -> pd.
         return d.head(k)
 
 def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.DataFrame,
-                                              api_key: str, historico=None, termo_busca=None, df_ap=None):
+                                              api_key: str, historico=None, termo_busca=None, df_ap=None, df_ss=None):
     """Pesquisa como a Pesquisa Textual e responde com inteligência.
     Retorna (resposta_texto, tabela_de_OS_encontradas_ou_None, resumo_da_busca)."""
     if not api_key:
@@ -1812,7 +1948,8 @@ def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.Data
 
     try:
         d = preparar_df_chat(df)
-        esquema = descrever_esquema(d)
+        fontes = montar_fontes_chat(d, df_ap, df_ss)
+        esquema = descrever_esquemas(d, fontes)
         stats_globais = montar_estatisticas_globais(d, df_ap, topo=5)
 
         plano = planejar_consulta(client, modelo, pergunta_usuario, esquema, historico)
@@ -1831,11 +1968,13 @@ def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.Data
                 plano["busca_todas"] = [[k] for k in kws]
                 plano["modo"] = "listar"
 
-        d_filtrado, tabela, desc_filtros, modo, aviso = executar_plano(d, plano)
+        d_filtrado, tabela, desc_filtros, modo, aviso = executar_plano(d, plano, fontes)
+        fonte_nome = plano.get("fonte") if plano.get("fonte") in fontes else "os"
     except Exception as e:
         return f"❌ Erro ao processar os dados: {e}", None, ""
 
     busca_aplicada = any(x.startswith("contém") for x in desc_filtros)
+    unid = FONTES_CHAT_ROTULO.get(fonte_nome, "OS")
     filtros_txt = "; ".join(desc_filtros) if desc_filtros else "nenhum"
 
     # Orçamento (em caracteres) de cada bloco do prompt, por nível. O nível sobe se a Groq recusar por tamanho (413/ITPM).
@@ -1864,12 +2003,13 @@ def responder_pergunta_livre_com_todo_arquivo(pergunta_usuario: str, df: pd.Data
 
         bloco_busca = f"""=== BUSCA REALIZADA (mesma lógica da Pesquisa Textual) ===
 Critérios: {filtros_txt}
-OS encontradas: {len(d_filtrado)}
+Fonte consultada: {FONTES_CHAT_DESC.get(fonte_nome, 'OS')}
+Registros encontrados ({unid}): {len(d_filtrado)}
 {('ATENÇÃO: ' + aviso) if aviso else ''}"""
 
         bloco_perfil = ""
         if busca_aplicada:
-            bloco_perfil = f"\n=== PERFIL DAS OS ENCONTRADAS ===\n{_cortar(perfil_conjunto(d_filtrado), orc['perfil'])}\n"
+            bloco_perfil = f"\n=== PERFIL DOS REGISTROS ENCONTRADOS ===\n{_cortar(perfil_fonte(d_filtrado), orc['perfil'])}\n"
 
         if modo == "listar":
             reg = registros_para_texto(tabela.head(orc["linhas"]), limite_txt=orc["campo"])
@@ -1915,7 +2055,7 @@ PERGUNTA: {pergunta_usuario}"""
 
     evidencia = (d_filtrado[_colunas_exibicao_chat(d_filtrado)].head(500)
                  if (busca_aplicada or modo == "listar") else tabela)
-    resumo = f"{filtros_txt} → {len(d_filtrado)} OS" if desc_filtros else f"{len(d_filtrado)} OS"
+    resumo = f"{filtros_txt} → {len(d_filtrado)} {unid}" if desc_filtros else f"{len(d_filtrado)} {unid}"
 
     ultimo_erro = None
     for nivel in range(len(ORCAMENTOS)):
@@ -1933,7 +2073,9 @@ PERGUNTA: {pergunta_usuario}"""
             # 413 / limite de tokens por minuto: tenta de novo com um prompt menor
             if (nivel < len(ORCAMENTOS) - 1
                     and any(k in msg for k in ("413", "request too large", "rate_limit", "tokens per minute", "itpm"))):
-                time.sleep(2)
+                m_esp = re.search(r"try again in (?:(\d+)m)?\s*(\d+(?:\.\d+)?)s", str(e))
+                espera = min(25.0, int(m_esp.group(1) or 0) * 60 + float(m_esp.group(2))) if m_esp else 2.0
+                time.sleep(espera)
                 continue
             break
     return f"❌ Erro ao responder pergunta: {ultimo_erro}", None, resumo
@@ -3787,7 +3929,8 @@ elif st.session_state.aba_ativa == "nlp":
 elif st.session_state.aba_ativa == "chat":
     st.subheader("💬 Chat Inteligente sobre a Base de Dados")
     st.write("Pergunte em linguagem natural: contagens, rankings, evolução mensal, OS atrasadas, "
-             "problemas recorrentes, OS específicas, comparações entre unidades, etc.")
+             "problemas recorrentes, OS específicas, comparações entre unidades, horas por manutentor, "
+             "solicitações por equipamento/solicitante etc. (o chat cruza OS, mão de obra e solicitações).")
 
     col_c1, col_c2 = st.columns([3, 1])
     with col_c1:
@@ -3815,7 +3958,8 @@ elif st.session_state.aba_ativa == "chat":
             resposta, evidencia, resumo_busca = responder_pergunta_livre_com_todo_arquivo(
                 pergunta.strip(), base_chat, groq_api_key_input,
                 historico=historico_anterior, termo_busca=None,
-                df_ap=(ap_perm[ap_perm["ID"].isin(base_chat["ID"])] if TEM_MO else None)
+                df_ap=(ap_perm[ap_perm["ID"].isin(base_chat["ID"])] if TEM_MO else None),
+                df_ss=(ss_perm[ss_perm["ID"].isin(base_chat["ID"])] if TEM_SS else None)
             )
         st.session_state.mensagens_chat.append(
             {"role": "assistant", "content": resposta, "evidencia": evidencia, "busca": resumo_busca}
@@ -3834,5 +3978,4 @@ elif st.session_state.aba_ativa == "chat":
             if ev is not None and len(ev) > 0:
                 with st.expander(f"📋 Ver as OS usadas nesta resposta ({len(ev)} exibidas)"):
                     st.dataframe(ev, use_container_width=True, hide_index=True)
-
 
