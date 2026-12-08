@@ -2449,7 +2449,15 @@ def solicitante_efetivo(d):
 
 
 def opcoes_manutentores(d):
-    return sorted(_manutentores_de(d))
+    """Quem apontou horas OU estava previsto (nomes que só diferem em acento aparecem uma vez)."""
+    nomes = _manutentores_de(d)
+    if "PREV_MANUTENTORES" in d.columns:
+        vistos = {_norm(n) for n in nomes}
+        for n in sorted(d["PREV_MANUTENTORES"].dropna().str.split("; ").explode().unique()):
+            if _norm(n) not in vistos:
+                nomes.add(n)
+                vistos.add(_norm(n))
+    return sorted(nomes)
 
 
 def opcoes_solicitantes(d):
@@ -2457,11 +2465,14 @@ def opcoes_solicitantes(d):
 
 
 def filtrar_manut_solic(d, manutentores=None, solicitantes=None):
-    """Filtra as OS por manutentor (basta UM dos selecionados ter apontado na OS) e/ou solicitante.
+    """Filtra as OS por manutentor (basta UM dos selecionados ter apontado OU estar previsto) e/ou solicitante.
     Listas vazias = sem filtro."""
-    if manutentores and "MO_MANUTENTORES" in d.columns:
-        alvo = set(manutentores)
-        mask = d["MO_MANUTENTORES"].fillna("").map(lambda s: bool(alvo & {x for x in str(s).split("; ") if x}))
+    if manutentores:
+        alvo = {_norm(n) for n in manutentores}
+        mask = pd.Series(False, index=d.index)
+        for col in ("MO_MANUTENTORES", "PREV_MANUTENTORES"):
+            if col in d.columns:
+                mask |= d[col].fillna("").map(lambda s: bool(alvo & {_norm(x) for x in str(s).split("; ") if x}))
         d = d[mask]
     if solicitantes:
         d = d[solicitante_efetivo(d).isin(set(solicitantes))]
@@ -2741,7 +2752,7 @@ def renderizar_painel_unidades(base_perm, unidades):
     # 2ª linha: filtros por manutentor / solicitante + disposição dos cards
     f1, f2, f3, f4 = st.columns([1.7, 1.7, 1.1, 1.1])
     with f1:
-        opc_manut = opcoes_manutentores(base_perm) if TEM_MO else []
+        opc_manut = opcoes_manutentores(base_perm)
         sel_manut = st.multiselect("Manutentor", opc_manut, key="painel_f_manut", placeholder="Todos",
                                    disabled=not opc_manut)
     with f2:
@@ -3126,8 +3137,10 @@ if acesso_total and MOSTRAR_UPLOAD:
         arq_os_up = st.file_uploader("OrdemServico.csv", type=["csv", "xls", "xlsx"], key="up_os")
         arq_mo_up = st.file_uploader("MaoDeObra.csv", type=["csv", "xls", "xlsx"], key="up_mo")
         arq_ss_up = st.file_uploader("SolicitacaoServico.csv", type=["csv", "xls", "xlsx"], key="up_ss")
+        arq_prev_up = st.file_uploader("OrdemServicoManutentoresPrevistos.csv", type=["csv", "xls", "xlsx"], key="up_prev")
+        arq_maq_up = st.file_uploader("OrdemServicoMaquinaEquipamento.csv", type=["csv", "xls", "xlsx"], key="up_maq")
 else:
-    arq_os_up = arq_mo_up = arq_ss_up = None
+    arq_os_up = arq_mo_up = arq_ss_up = arq_prev_up = arq_maq_up = None
 if st.sidebar.button("🔄 Recarregar dados", use_container_width=True, key="side_recarregar", type="secondary"):
     carregar_base.clear()
     preparar_base.clear()
@@ -3154,11 +3167,15 @@ def _carregar(rotulo, arquivo_padrao, upload, url):
 df_bruto, origem_base, erro_base, quando_os = _carregar("OS", ARQUIVO_PADRAO, arq_os_up, _secret("BASE_OS_URL"))
 df_bruto_mo, origem_mo, erro_mo, quando_mo = _carregar("MO", ARQUIVO_PADRAO_MO, arq_mo_up, _secret("BASE_MO_URL"))
 df_bruto_ss, origem_ss, erro_ss, quando_ss = _carregar("SS", ARQUIVO_PADRAO_SS, arq_ss_up, _secret("BASE_SS_URL"))
-df_bruto_prev, _, erro_prev, _ = _carregar("PREV", ARQUIVO_PADRAO_PREV, None, _secret("BASE_PREV_URL"))
-df_bruto_maq, _, erro_maq, _ = _carregar("MAQ", ARQUIVO_PADRAO_MAQ, None, _secret("BASE_MAQ_URL"))
+df_bruto_prev, _, erro_prev, _ = _carregar("PREV", ARQUIVO_PADRAO_PREV, arq_prev_up, _secret("BASE_PREV_URL"))
+df_bruto_maq, _, erro_maq, _ = _carregar("MAQ", ARQUIVO_PADRAO_MAQ, arq_maq_up, _secret("BASE_MAQ_URL"))
 for _erro in (erro_prev, erro_maq):
     if _erro:
         st.warning(f"⚠️ {_erro}")
+if df_bruto_prev is None and not erro_prev:
+    st.warning("⚠️ A base de manutentores previstos (OrdemServicoManutentoresPrevistos.csv) não foi encontrada. "
+               "Coloque o arquivo na pasta do app ou configure BASE_PREV_URL em secrets; "
+               "sem ela, o filtro por Manutentor considera apenas quem apontou horas.")
 
 if df_bruto is None:
     st.error(f"❌ {erro_base or ('Nenhuma base de OS encontrada. Coloque `' + ARQUIVO_PADRAO + '` na pasta do app, configure `BASE_OS_URL` em secrets (link do OneDrive/SharePoint) ou envie o arquivo pela barra lateral.')}")
@@ -3293,6 +3310,13 @@ if TEM_MO:
     if _opc_manut:
         manut_escolhidos = st.sidebar.multiselect("Filtrar por Manutentor", _opc_manut,
                                                   key=f"f_manut_{unidade_escolhida}", placeholder="Todos")
+if manut_escolhidos:
+    _alvo = {_norm(n) for n in manut_escolhidos}
+    def _tem(col):
+        return df[col].fillna("").map(lambda t: bool(_alvo & {_norm(x) for x in str(t).split("; ") if x}))
+    _n_prev = int(_tem("PREV_MANUTENTORES").sum())
+    _n_mo = int(_tem("MO_MANUTENTORES").sum())
+    st.sidebar.caption(f"👷 Na unidade: {_n_prev} OS como previsto · {_n_mo} OS com apontamento")
 _opc_solic = opcoes_solicitantes(df)
 if _opc_solic:
     solic_escolhidos = st.sidebar.multiselect("Filtrar por Solicitante", _opc_solic,
@@ -3476,7 +3500,7 @@ if st.session_state.aba_ativa == "dash":
     fmt_int = _fmt_int
     ap_d = ap_perm[ap_perm["ID"].isin(d["ID"])] if TEM_MO else None   # apontamentos das OS filtradas
     if TEM_MO and manut_escolhidos:
-        ap_d = ap_d[ap_d["MANUTENTOR"].isin(manut_escolhidos)]   # com filtro de manutentor, só os apontamentos dele(s)
+        ap_d = ap_d[ap_d["MANUTENTOR"].map(_norm).isin({_norm(n) for n in manut_escolhidos})]   # com filtro de manutentor, só os apontamentos dele(s)
     _filtros_ativos = ([f"Previstas para hoje ({_hoje_dia:%d/%m/%Y})"] if _ativo_hoje else []) + \
                       ([f"Manutentor: {', '.join(manut_escolhidos)}"] if manut_escolhidos else []) + \
                       ([f"Solicitante: {', '.join(solic_escolhidos)}"] if solic_escolhidos else [])
