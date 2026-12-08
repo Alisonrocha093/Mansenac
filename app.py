@@ -15,12 +15,17 @@ Gerenciador de OS & Relatórios IA  —  duas bases correlacionadas (OrdemServic
     2) link de compartilhamento do OneDrive/SharePoint em st.secrets (BASE_OS_URL / BASE_MO_URL)
     3) arquivo local (OrdemServico.csv / MaoDeObra.csv) na pasta do app
   A base de mão de obra é opcional: sem ela o app abre normalmente, só com as OS.
+• OrdemServicoManutentoresPrevistos.csv (BASE_PREV_URL) e OrdemServicoMaquinaEquipamento.csv (BASE_MAQ_URL):
+  opcionais, ligadas por idOrdemServico. Criam as colunas PREV_* (previsto x executado) e MAQ_* (equipamento,
+  histórico e recorrência). O nome do equipamento é DEDUZIDO do campo "maquina" das solicitações.
 
 Segredos (.streamlit/secrets.toml):
     GROQ_API_KEY = "..."
     BASE_OS_URL  = "https://.../OrdemServico.csv"     # link "Compartilhar" do OneDrive/SharePoint
     BASE_MO_URL  = "https://.../MaoDeObra.csv"        # idem (opcional)
     BASE_SS_URL  = "https://.../SolicitacaoServico.csv"  # idem (opcional)
+    BASE_PREV_URL = "https://.../OrdemServicoManutentoresPrevistos.csv"  # idem (opcional)
+    BASE_MAQ_URL  = "https://.../OrdemServicoMaquinaEquipamento.csv"     # idem (opcional)
     [ONEDRIVE_GRAPH]   tenant_id / client_id / client_secret   # opcional: só para links restritos à organização
     [SENHA_APP]    usuario = "senha inicial"
     [PERMISSOES]   usuario = ["*"]  ou  ["HOTEL", "CEP ZONA NORTE"]   # nomes iguais aos da coluna unidade
@@ -450,6 +455,8 @@ if not verificar_autenticacao():
 ARQUIVO_PADRAO = "OrdemServico.csv"
 ARQUIVO_PADRAO_MO = "MaoDeObra.csv"
 ARQUIVO_PADRAO_SS = "SolicitacaoServico.csv"
+ARQUIVO_PADRAO_PREV = "OrdemServicoManutentoresPrevistos.csv"
+ARQUIVO_PADRAO_MAQ = "OrdemServicoMaquinaEquipamento.csv"
 CACHE_TTL = 1800
 
 # --- 2ª base: MaoDeObra.csv (1 linha = 1 apontamento de um manutentor em uma OS) ---
@@ -948,6 +955,91 @@ def integrar_solicitacoes(os_df: pd.DataFrame, ss: pd.DataFrame):
     return d, e
 
 
+# ==========================================
+# MANUTENTORES PREVISTOS (4ª base) E MÁQUINAS/EQUIPAMENTOS (5ª base)
+# ==========================================
+def _padronizar_par(df_bruto, coluna_csv, destino, rotulo):
+    """Bases de 2 colunas (idOrdemServico + valor), sem linhas vazias ou repetidas."""
+    mapa = {_chave("idOrdemServico"): "ID", _chave(coluna_csv): destino}
+    d = df_bruto.rename(columns={c: mapa.get(_chave(_nome_coluna_csv(c)), c) for c in df_bruto.columns})
+    if "ID" not in d.columns or destino not in d.columns:
+        raise ValueError(f"colunas ausentes na base de {rotulo}: idOrdemServico e {coluna_csv}")
+    d = d[["ID", destino]].copy()
+    d["ID"] = pd.to_numeric(d["ID"], errors="coerce").astype("Int64")
+    if destino == "ID_MAQUINA":
+        num = pd.to_numeric(d[destino], errors="coerce").astype("Int64")
+        d[destino] = num.astype(str).where(num.notna())
+    else:
+        d[destino] = _limpar_texto(d[destino]).str.upper()
+    return d.dropna().drop_duplicates().reset_index(drop=True)
+
+
+def _juntar(s):
+    return "; ".join(sorted(set(s.dropna().astype(str)))) or None
+
+
+def integrar_previstos(d, prev):
+    """Cria PREV_* e compara quem estava previsto com quem apontou horas."""
+    d["PREV_MANUTENTORES"] = d["ID"].map(prev.groupby("ID")["MANUTENTOR_PREVISTO"].agg(_juntar))
+    d["PREV_QTD"] = d["ID"].map(prev.groupby("ID").size()).fillna(0).astype(int)
+
+    def situacao(previstos, executores, tem_mo):
+        p = set(previstos.split("; ")) if isinstance(previstos, str) else set()
+        e = set(executores.split("; ")) if isinstance(executores, str) else set()
+        e.discard("NÃO INFORMADO")
+        if not p:
+            return "Sem previsão"
+        if not tem_mo:
+            return None
+        if not e:
+            return "Sem apontamento"
+        p_n, e_n = {_norm(x) for x in p}, {_norm(x) for x in e}
+        if p_n == e_n:
+            return "Conforme previsto"
+        if p_n < e_n:
+            return "Previstos + apoio extra"
+        if p_n & e_n:
+            return "Parte dos previstos"
+        return "Somente não previstos"
+
+    tem_mo = bool((d["MO_APONTAMENTOS"] > 0).any())
+    d["PREV_SITUACAO"] = [situacao(p, e, tem_mo) for p, e in zip(d["PREV_MANUTENTORES"], d["MO_MANUTENTORES"])]
+    return d
+
+
+def integrar_maquinas(d, maq):
+    """Cria MAQ_* (agregadas por OS, sem duplicar linhas): nome deduzido, histórico e recorrência."""
+    base = d.drop_duplicates("ID")[["ID", "SS_LOCAL", "STATUS_GRUPO", "TIPO DE MANUTENÇÃO", "ABERTO EM"]]
+    m = maq.merge(base, on="ID", how="inner")
+    if m.empty:
+        raise ValueError("nenhum idOrdemServico da base de equipamentos existe na base de OS")
+
+    # Nome: só OS com UM equipamento; vale o local da SS que for maioria (>= 60%) para aquele ID
+    unicas = m[m.groupby("ID")["ID_MAQUINA"].transform("size") == 1].dropna(subset=["SS_LOCAL"])
+    nomes = {}
+    for idm, serie in unicas.groupby("ID_MAQUINA")["SS_LOCAL"]:
+        vc = serie.value_counts()
+        if vc.iloc[0] / vc.sum() >= 0.6:
+            nomes[idm] = f"{vc.index[0]} (ID {idm})"
+    m["MAQUINA"] = m["ID_MAQUINA"].map(nomes).fillna("ID " + m["ID_MAQUINA"])
+
+    validas = m[m["STATUS_GRUPO"] != "Canceladas"]
+    corretivas = validas[validas["TIPO DE MANUTENÇÃO"].str.contains("CORRETIVA", na=False)]
+    m["_HIST"] = m["ID_MAQUINA"].map(validas.groupby("ID_MAQUINA").size()).fillna(0)
+    m["_CORR"] = m["ID_MAQUINA"].map(corretivas.groupby("ID_MAQUINA").size()).fillna(0)
+    c = corretivas.sort_values(["ID_MAQUINA", "ABERTO EM", "ID"]).copy()
+    c["_INT"] = c.groupby("ID_MAQUINA")["ABERTO EM"].diff().dt.total_seconds() / 86400
+
+    g = m.groupby("ID")
+    d["MAQ_IDS"] = d["ID"].map(g["ID_MAQUINA"].agg(_juntar))
+    d["MAQUINA"] = d["ID"].map(g["MAQUINA"].agg(_juntar))
+    d["MAQ_QTD"] = d["ID"].map(g.size()).fillna(0).astype(int)
+    d["MAQ_OS_HISTORICO"] = d["ID"].map(g["_HIST"].max())
+    d["MAQ_CORRETIVAS_HISTORICO"] = d["ID"].map(g["_CORR"].max())
+    d["MAQ_DIAS_DESDE_CORRETIVA"] = d["ID"].map(c.groupby("ID")["_INT"].min())
+    return d
+
+
 def qualidade_integracao_ss(n_linhas_ss, ss, os_df):
     """Diagnóstico da ligação SS ↔ OS (mostrado só a quem tem acesso total)."""
     sem_id = int(ss["ID"].isna().sum())
@@ -1146,9 +1238,10 @@ def classificar_texto_nlp(df: pd.DataFrame, coluna_texto: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Preparando as bases (datas, status, classificação NLP e mão de obra)...")
-def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None):
+def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None,
+                  df_bruto_prev=None, df_bruto_maq=None):
     """Padroniza o CSV e cria TODAS as colunas auxiliares usadas por dashboard, painel, pesquisa e chat.
-    Retorna (OS, apontamentos_MO, solicitacoes_SS, erro_ss). MO e SS são opcionais; erro na SS não derruba o app."""
+    Retorna (OS, apontamentos_MO, solicitacoes_SS, erro_ss, extras). Só a base de OS é obrigatória."""
     d = padronizar_base(df_bruto)
     hoje = pd.Timestamp.today().normalize()
 
@@ -1218,12 +1311,31 @@ def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None):
         )
 
     d["SOLICITANTE"] = d["SOLICITANTE"].fillna("Não informado")
+    # Previstos e equipamentos (opcionais)
+    for c in ["PREV_MANUTENTORES", "PREV_SITUACAO", "MAQ_IDS", "MAQUINA"]:
+        d[c] = None
+    d["PREV_QTD"] = 0
+    d["MAQ_QTD"] = 0
+    for c in ["MAQ_OS_HISTORICO", "MAQ_CORRETIVAS_HISTORICO", "MAQ_DIAS_DESDE_CORRETIVA"]:
+        d[c] = np.nan
+    extras = {"erros": [], "orfaos": {}}
+    for bruto, col, destino, rotulo, integrar in [
+            (df_bruto_prev, "manutentor", "MANUTENTOR_PREVISTO", "manutentores previstos", integrar_previstos),
+            (df_bruto_maq, "idMaquina", "ID_MAQUINA", "equipamentos", integrar_maquinas)]:
+        if bruto is None or not len(bruto):
+            continue
+        try:
+            par = _padronizar_par(bruto, col, destino, rotulo)
+            d = integrar(d.copy(), par)
+            extras["orfaos"][rotulo] = int((~par["ID"].isin(d["ID"])).sum())
+        except Exception as e:
+            extras["erros"].append(f"Base de {rotulo} ignorada: {e}")
     # Texto completo (sem acentos, minúsculo) para pesquisa e chat (inclui os manutentores)
     texto = pd.Series("", index=d.index)
-    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"] + COLUNAS_TEXTO_SS:
+    for c in COLUNAS_TEXTO + ["CATEGORIA_NLP", "MO_MANUTENTORES"] + COLUNAS_TEXTO_SS + ["PREV_MANUTENTORES", "MAQUINA"]:
         texto = texto + " " + d[c].fillna("").astype(str)
     d["TEXTO_COMPLETO"] = texto.map(_norm)
-    return d, ap, ss, erro_ss
+    return d, ap, ss, erro_ss, extras
 
 
 def exportar_formato_csv(d: pd.DataFrame) -> bytes:
@@ -1396,8 +1508,11 @@ def descrever_esquema(d: pd.DataFrame, ignorar=(), max_chars: int = 300) -> str:
     return "\n".join(linhas)
 
 
-FONTES_CHAT_ROTULO = {"os": "OS", "mao_de_obra": "apontamentos", "solicitacoes": "solicitações"}
+FONTES_CHAT_ROTULO = {"os": "OS", "mao_de_obra": "apontamentos", "solicitacoes": "solicitações",
+                      "previstos": "previsões", "equipamentos": "vínculos OS-equipamento"}
 FONTES_CHAT_DESC = {
+    "previstos": "manutentores previstos (1 linha por OS x manutentor previsto; APONTOU diz se ele lançou horas)",
+    "equipamentos": "equipamentos (1 linha por OS x equipamento; nome deduzido das solicitações)",
     "os": "ordens de serviço (1 linha por OS; já traz o resumo da solicitação SS_* e da mão de obra MO_*)",
     "mao_de_obra": "apontamentos de mão de obra (1 linha por apontamento de manutentor; dados da OS cruzados pela chave idOrdemServico)",
     "solicitacoes": "solicitações de serviço (1 linha por SS; dados da OS cruzados pela chave idOrdemServico)",
@@ -1449,6 +1564,30 @@ def montar_fontes_chat(d: pd.DataFrame, df_ap=None, df_ss=None) -> dict:
             txt = txt + " " + ss["TEXTO_COMPLETO"].fillna("")
         ss["TEXTO_COMPLETO"] = txt.map(_norm)
         fontes["solicitacoes"] = ss
+
+    if "PREV_MANUTENTORES" in d.columns and d["PREV_MANUTENTORES"].notna().any():
+        p = d[d["PREV_MANUTENTORES"].notna()].copy()
+        p["MANUTENTOR_PREVISTO"] = p["PREV_MANUTENTORES"].str.split("; ")
+        p = p.explode("MANUTENTOR_PREVISTO").reset_index(drop=True)
+        if df_ap is not None and len(df_ap):
+            horas = df_ap.groupby(["ID", "MANUTENTOR"])["HORAS"].sum()
+            chaves = pd.MultiIndex.from_frame(p[["ID", "MANUTENTOR_PREVISTO"]])
+            p["APONTOU"] = chaves.isin(horas.index)
+            p["HORAS_DO_PREVISTO"] = horas.reindex(chaves).fillna(0).values
+        fontes["previstos"] = p
+
+    if "MAQ_IDS" in d.columns and d["MAQ_IDS"].notna().any():
+        m = d[d["MAQ_IDS"].notna()].copy()
+        # MAQ_IDS e MAQUINA são listas ordenadas separadamente: o par é refeito pelo ID
+        nomes = dict(zip(m.loc[m["MAQ_QTD"] == 1, "MAQ_IDS"], m.loc[m["MAQ_QTD"] == 1, "MAQUINA"]))
+        for rotulo in m["MAQUINA"].str.split("; ").explode().dropna().unique():
+            achado = re.search(r"\(ID (\d+)\)$", rotulo)
+            if achado:
+                nomes[achado.group(1)] = rotulo
+        m["ID_MAQUINA"] = m["MAQ_IDS"].str.split("; ")
+        m = m.explode("ID_MAQUINA").reset_index(drop=True)
+        m["NOME_EQUIPAMENTO"] = m["ID_MAQUINA"].map(nomes).fillna("ID " + m["ID_MAQUINA"])
+        fontes["equipamentos"] = m
     return fontes
 
 
@@ -1545,14 +1684,16 @@ def planejar_consulta(client, modelo, pergunta, esquema, historico) -> dict:
     hist_txt = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in (historico or [])[-4:])
     metricas = [c for c in ("TEMPO_DIAS", "TEMPO_RESOLUCAO_DIAS", "DIAS_ATRASO", "IDADE_DIAS",
                             "CUSTO_TOT", "CUSTO_MAT", "CUSTO_MOE",
-                            "MO_HORAS", "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES", "HORAS") if f"- {c} (" in esquema]
+                            "MO_HORAS", "MO_APONTAMENTOS", "MO_QTD_MANUTENTORES", "HORAS", "HORAS_DO_PREVISTO",
+                            "PREV_QTD", "MAQ_QTD", "MAQ_DIAS_DESDE_CORRETIVA") if f"- {c} (" in esquema]
     regras_fontes = ""
     if "=== FONTE " in esquema:
         regras_fontes = """
 - FONTES: o campo "fonte" escolhe a tabela consultada. "os" (padrão): 1 linha por OS; já traz o resumo dos outros bancos (SS_* = solicitação que originou a OS; MO_HORAS e MO_MANUTENTORES = mão de obra total da OS). "mao_de_obra": 1 linha por APONTAMENTO de manutentor (use para horas, produtividade, quem atuou em quê, manutentor x unidade/categoria/tipo; a coluna de horas é HORAS). "solicitacoes": 1 linha por SOLICITAÇÃO (use para volume de pedidos, solicitantes, equipamento/local = LOCAL_SS, sintomas, recorrência por equipamento, tempo da solicitação até a OS). Escolha a fonte cuja unidade de contagem responde à pergunta; na dúvida, use "os".
 - Em "mao_de_obra" e "solicitacoes", metrica "contagem" conta apontamentos/solicitações; para contar OS DISTINTAS use metrica "contagem_os". Horas: metrica "soma" com coluna_metrica "HORAS" (fonte mao_de_obra).
 - Para CRUZAR bancos, use agrupar_por com colunas dos dois lados na mesma fonte (ex.: fonte mao_de_obra com agrupar_por ["MANUTENTOR","CATEGORIA_NLP"]; fonte solicitacoes com agrupar_por ["UNIDADE","LOCAL_SS"]). Filtros e busca_todas também enxergam os dados da OS em qualquer fonte.
-- O equipamento/local só existe na solicitação (LOCAL_SS / SS_LOCAL). Recorrência por equipamento: fonte "solicitacoes", agrupar_por ["LOCAL_SS"] (ou ["UNIDADE","LOCAL_SS"]), metrica contagem."""
+- Equipamento: se existir a fonte "equipamentos", use-a para recorrência (agrupar_por ["NOME_EQUIPAMENTO"], metrica contagem_os); senão use "solicitacoes" com LOCAL_SS.
+- Quem estava PREVISTO: fonte "previstos" (MANUTENTOR_PREVISTO, APONTOU). Quem EXECUTOU: fonte "mao_de_obra". Previsto x executado por OS: PREV_SITUACAO."""
     prompt = f"""Hoje é {pd.Timestamp.today():%d/%m/%Y}.
 Você converte perguntas sobre uma base de Ordens de Serviço (OS) de manutenção das unidades do Senac em um plano de consulta JSON.
 
@@ -1673,6 +1814,11 @@ def _colunas_exibicao(d: pd.DataFrame) -> list:
     if "MO_HORAS" in d.columns:
         base.append("MO_HORAS")
 
+    for c in ["MAQUINA", "MAQ_CORRETIVAS_HISTORICO", "MAQ_DIAS_DESDE_CORRETIVA",
+              "PREV_MANUTENTORES", "PREV_SITUACAO"]:
+        if c in d.columns and d[c].notna().any():
+            base.append(c)
+
     return list(dict.fromkeys(c for c in base if c in d.columns))
 
 
@@ -1686,6 +1832,14 @@ def _colunas_exibicao_chat(d: pd.DataFrame) -> list:
         base = ["CODIGO_SS", "DATA_SS", "STATUS_SS", "SOLICITANTE_SS", "LOCAL_SS", "SINTOMA_SS", "PRIORIDADE_SS",
                 "OBSERVACAO_SS", "CÓDIGO", "UNIDADE", "STATUS", "FINALIZAÇÃO", "MO_MANUTENTORES"]
         return [c for c in dict.fromkeys(base) if c in d.columns]
+    if "MANUTENTOR_PREVISTO" in d.columns:                            # fonte: previstos
+        base = ["CÓDIGO", "UNIDADE", "MANUTENTOR_PREVISTO", "APONTOU", "HORAS_DO_PREVISTO", "STATUS",
+                "EXEC. PREVISTA", "FINALIZAÇÃO", "PREV_SITUACAO", "MAQUINA"]
+        return [c for c in base if c in d.columns]
+    if "ID_MAQUINA" in d.columns:                                     # fonte: equipamentos
+        base = ["CÓDIGO", "UNIDADE", "NOME_EQUIPAMENTO", "ABERTO EM", "FINALIZAÇÃO", "STATUS",
+                "TIPO DE MANUTENÇÃO", "CATEGORIA_NLP", "OBSERVAÇÃO ABERTURA", "MO_MANUTENTORES"]
+        return [c for c in base if c in d.columns]
     cols = _colunas_exibicao(d)
     extras = [c for c in COLUNAS_SS_NA_OS if c in d.columns and c != "SS_QTD"]
     # só inclui as SS_* quando há OS originadas de solicitação (evita colunas vazias no prompt)
@@ -1768,6 +1922,10 @@ def perfil_conjunto(d: pd.DataFrame) -> str:
         mn = d["MO_MANUTENTORES"].dropna().str.split("; ").explode().value_counts().head(8).to_dict()
         if mn:
             p.append(f"Manutentores que mais atuaram (nº de OS): {mn}")
+    if "MAQUINA" in d.columns and d["MAQUINA"].notna().any():
+        p.append(f"Equipamentos com mais OS: {d['MAQUINA'].dropna().str.split('; ').explode().value_counts().head(8).to_dict()}")
+    if "PREV_SITUACAO" in d.columns and d["PREV_SITUACAO"].notna().any():
+        p.append(f"Previsto x executado: {d['PREV_SITUACAO'].value_counts().to_dict()}")
     if "SS_QTD" in d.columns and (d["SS_QTD"] > 0).any():
         com = d["SS_QTD"] > 0
         p.append(f"OS originadas de solicitação (SS): {int(com.sum())} de {len(d)}")
@@ -1812,6 +1970,10 @@ def perfil_fonte(d: pd.DataFrame) -> str:
         if "SS_DIAS_ATE_FINALIZACAO" in d.columns and d["SS_DIAS_ATE_FINALIZACAO"].notna().any():
             p.append(f"Dias médios da solicitação até a finalização da OS: {d['SS_DIAS_ATE_FINALIZACAO'].mean():.1f}")
         return "\n".join(p)
+    if "MANUTENTOR_PREVISTO" in d.columns or "ID_MAQUINA" in d.columns:
+        col = "MANUTENTOR_PREVISTO" if "MANUTENTOR_PREVISTO" in d.columns else "NOME_EQUIPAMENTO"
+        top = d.groupby(col)["ID"].nunique().sort_values(ascending=False).head(10).to_dict()
+        return f"OS distintas: {d['ID'].nunique()}\nOS por {col}: {top}"
     return perfil_conjunto(d)
 
 
@@ -2992,6 +3154,11 @@ def _carregar(rotulo, arquivo_padrao, upload, url):
 df_bruto, origem_base, erro_base, quando_os = _carregar("OS", ARQUIVO_PADRAO, arq_os_up, _secret("BASE_OS_URL"))
 df_bruto_mo, origem_mo, erro_mo, quando_mo = _carregar("MO", ARQUIVO_PADRAO_MO, arq_mo_up, _secret("BASE_MO_URL"))
 df_bruto_ss, origem_ss, erro_ss, quando_ss = _carregar("SS", ARQUIVO_PADRAO_SS, arq_ss_up, _secret("BASE_SS_URL"))
+df_bruto_prev, _, erro_prev, _ = _carregar("PREV", ARQUIVO_PADRAO_PREV, None, _secret("BASE_PREV_URL"))
+df_bruto_maq, _, erro_maq, _ = _carregar("MAQ", ARQUIVO_PADRAO_MAQ, None, _secret("BASE_MAQ_URL"))
+for _erro in (erro_prev, erro_maq):
+    if _erro:
+        st.warning(f"⚠️ {_erro}")
 
 if df_bruto is None:
     st.error(f"❌ {erro_base or ('Nenhuma base de OS encontrada. Coloque `' + ARQUIVO_PADRAO + '` na pasta do app, configure `BASE_OS_URL` em secrets (link do OneDrive/SharePoint) ou envie o arquivo pela barra lateral.')}")
@@ -3002,7 +3169,8 @@ if erro_ss:
     st.warning(f"⚠️ Base de solicitações indisponível — o painel abre sem os dados cruzados das solicitações. {erro_ss}")
 
 try:
-    base_total, ap_total, ss_total, erro_ss_prep = preparar_base(df_bruto, df_bruto_mo, df_bruto_ss)
+    base_total, ap_total, ss_total, erro_ss_prep, extras_prep = preparar_base(
+        df_bruto, df_bruto_mo, df_bruto_ss, df_bruto_prev, df_bruto_maq)
 except Exception as e:
     if df_bruto_mo is None:
         st.error(f"❌ A base não está no formato esperado: {e}")
@@ -3010,7 +3178,8 @@ except Exception as e:
     st.warning(f"⚠️ A base de mão de obra não está no formato esperado ({e}). O painel abre somente com as OS.")
     df_bruto_mo = None
     try:
-        base_total, ap_total, ss_total, erro_ss_prep = preparar_base(df_bruto, None, df_bruto_ss)
+        base_total, ap_total, ss_total, erro_ss_prep, extras_prep = preparar_base(
+            df_bruto, None, df_bruto_ss, df_bruto_prev, df_bruto_maq)
     except Exception as e2:
         st.error(f"❌ A base não está no formato esperado: {e2}")
         st.stop()
@@ -3021,6 +3190,14 @@ TEM_SS = ss_total is not None and len(ss_total) > 0
 if erro_ss_prep:
     st.warning(f"⚠️ A base de solicitações não está no formato esperado ({erro_ss_prep}). "
                "O painel abre sem os dados cruzados das solicitações.")
+
+for _erro in extras_prep["erros"]:
+    st.warning(f"⚠️ {_erro}")
+if acesso_total and extras_prep["orfaos"]:
+    st.sidebar.caption(
+        f"🔗 OS com equipamento: {int((base_total['MAQ_QTD'] > 0).sum())} · com manutentor previsto: "
+        f"{int((base_total['PREV_QTD'] > 0).sum())} (de {len(base_total)}). Linhas sem OS correspondente: "
+        + ", ".join(f"{k}: {v}" for k, v in extras_prep["orfaos"].items()))
 
 # ---------- Unidades (coluna `unidade` do CSV) ----------
 st.sidebar.markdown("---")
@@ -3807,7 +3984,8 @@ elif st.session_state.aba_ativa == "busca":
             st.markdown("---")
             st.markdown("#### 📋 Listagem das OS Encontradas")
             cols_exibir = [c for c in ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "TIPO DE MANUTENÇÃO", "PLANO DE MANUTENÇÃO",
-                                       "CATEGORIA_NLP", coluna_comentario] if c in df_resultado.columns]
+                                       "CATEGORIA_NLP", "MAQUINA", "PREV_MANUTENTORES", "MO_MANUTENTORES",
+                                       "PREV_SITUACAO", coluna_comentario] if c in df_resultado.columns]
             st.dataframe(df_resultado[cols_exibir], use_container_width=True, hide_index=True)
             st.download_button("⬇️ Baixar resultado (CSV no mesmo formato da base)",
                                exportar_formato_csv(df_resultado), file_name="OrdemServico_pesquisa.csv",
@@ -3837,7 +4015,9 @@ elif st.session_state.aba_ativa == "nlp":
 
         dims_nlp = {"Plano de manutenção": "PLANO DE MANUTENÇÃO", "Sintoma": "SINTOMA",
                     "Causa do defeito": "CAUSA DO DEFEITO", "Solução": "SOLUÇÃO DO DEFEITO",
-                    "Tipo de falha": "TIPO DE FALHA", "Solicitante": "SOLICITANTE", "Tipo de manutenção": col_tipo_servico}
+                    "Tipo de falha": "TIPO DE FALHA", "Solicitante": "SOLICITANTE", "Tipo de manutenção": col_tipo_servico,
+                    "Equipamento": "MAQUINA", "Manutentor previsto": "PREV_MANUTENTORES",
+                    "Previsto x executado": "PREV_SITUACAO"}
         if unidade_escolhida == VISAO_GERAL:
             dims_nlp = {"Unidade": "UNIDADE", **dims_nlp}
         dims_nlp = {k_: v for k_, v in dims_nlp.items() if df_cat[v].notna().any()}
@@ -3909,7 +4089,8 @@ elif st.session_state.aba_ativa == "nlp":
                 candidatos_cols = [
                     "CÓDIGO", "UNIDADE", "ABERTO EM", "EXEC. PREVISTA",
                     "FINALIZAÇÃO", "STATUS", "Manutentor executor",
-                    col_tipo_servico, "PRIORIDADE", col_item, coluna_comentario
+                    col_tipo_servico, "PRIORIDADE", "MAQUINA", "PREV_MANUTENTORES", "PREV_SITUACAO",
+                    col_item, coluna_comentario
                 ]
                 
                 cols_mostrar = list(dict.fromkeys(
@@ -3978,4 +4159,3 @@ elif st.session_state.aba_ativa == "chat":
             if ev is not None and len(ev) > 0:
                 with st.expander(f"📋 Ver as OS usadas nesta resposta ({len(ev)} exibidas)"):
                     st.dataframe(ev, use_container_width=True, hide_index=True)
-
