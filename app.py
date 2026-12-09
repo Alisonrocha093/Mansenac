@@ -732,8 +732,15 @@ def baixar_arquivo_compartilhado(url: str):
     return None, "; ".join(dict.fromkeys(erros)) or "sem resposta"
 
 
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _geracao_sync():
+    """Marca única compartilhada pelas 5 bases: entra na chave do cache de TODAS, então elas expiram e são
+    baixadas de novo JUNTAS (antes cada base tinha o seu próprio relógio de 30 min e podiam ficar defasadas)."""
+    return time.time()
+
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Carregando as bases (OS e mão de obra)...")
-def _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime):
+def _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime, sync=0):
     """Lê UMA das bases (rotulo = 'OS' ou 'MO'). Erros são levantados (assim NÃO ficam em cache por 30 min).
     Retorna (df_bruto, origem, carregado_em); df_bruto=None quando nenhuma fonte foi configurada."""
     agora = pd.Timestamp.now()
@@ -750,16 +757,21 @@ def _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local
     return None, "", agora
 
 
-def carregar_base(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime):
+def carregar_base(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime, sync=0):
     """Retorna (df_bruto, origem, erro, carregado_em)."""
     try:
-        df, origem, quando = _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime)
+        df, origem, quando = _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime, sync)
         return df, origem, None, quando
     except Exception as e:
         return None, "", str(e), None
 
 
-carregar_base.clear = _carregar_base_cache.clear   # mantém os botões "Recarregar" funcionando
+def _limpar_bases():
+    _carregar_base_cache.clear()
+    _geracao_sync.clear()   # nova geração: todas as bases são relidas juntas
+
+
+carregar_base.clear = _limpar_bases   # mantém os botões "Recarregar" funcionando
 
 
 def padronizar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
@@ -789,6 +801,7 @@ def padronizar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
         d[c] = _limpar_texto(d[c])
     for c in ["STATUS", "TIPO DE MANUTENÇÃO", "UNIDADE", "PRIORIDADE"]:
         d[c] = d[c].str.upper()
+    d["UNIDADE"] = d["UNIDADE"].str.replace(r"\s+", " ", regex=True).str.strip()   # "CEP  ZONA NORTE" = "CEP ZONA NORTE"
     d["UNIDADE"] = d["UNIDADE"].map(lambda x: UNIDADE_ALIAS.get(x, x) if isinstance(x, str) else x)
     d["UNIDADE"] = d["UNIDADE"].fillna("SEM UNIDADE")
     d["STATUS"] = d["STATUS"].fillna("NÃO INFORMADO")
@@ -798,6 +811,12 @@ def padronizar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
         d[c] = _parse_data(d[c])
     for c in ["ID", "CÓDIGO"]:
         d[c] = pd.to_numeric(d[c], errors="coerce").astype("Int64")
+
+    # Chave de ligação: 1 número de OS = 1 linha. Repetições do mesmo número receberiam DE NOVO a mão de obra,
+    # solicitação, previstos e equipamento agregados por esse número (horas e contagens dobrados).
+    com_id = d["ID"].notna()
+    d = (pd.concat([d[com_id].drop_duplicates(subset=["ID"], keep="first"), d[~com_id]])
+         .sort_index().reset_index(drop=True))
 
     d["CUSTO_MAT"] = (limpar_coluna_monetaria(d["CUSTO COM MATERIAIS"]).values
                       if "CUSTO COM MATERIAIS" in d.columns else 0.0)
@@ -825,7 +844,8 @@ def padronizar_mao_de_obra(df_bruto: pd.DataFrame) -> pd.DataFrame:
         if c not in d.columns:
             d[c] = np.nan
 
-    d["MANUTENTOR"] = _limpar_texto(d["MANUTENTOR"]).str.upper().fillna("NÃO INFORMADO")
+    d["MANUTENTOR"] = (_limpar_texto(d["MANUTENTOR"]).str.upper().str.replace(r"\s+", " ", regex=True)
+                       .str.strip().fillna("NÃO INFORMADO"))
     d["INICIO"] = _parse_data(d["INICIO"])
     d["TERMINO"] = _parse_data(d["TERMINO"])
     d["ID"] = pd.to_numeric(d["ID"], errors="coerce").astype("Int64")
@@ -855,11 +875,12 @@ def integrar_mao_de_obra(os_df: pd.DataFrame, ap: pd.DataFrame):
     • os_df : as OS + colunas MO_* (apontamentos AGREGADOS por OS → continua 1 linha por OS, nada se duplica)
     • ap_enr: cada apontamento + atributos da OS (unidade, categoria, tipo...) → análises por manutentor"""
     g = ap.groupby("ID")
+    gn = ap[ap["MANUTENTOR"] != "NÃO INFORMADO"].groupby("ID")["MANUTENTOR"]   # apontamento sem nome conta horas, mas não é "um manutentor"
     agg = pd.DataFrame({
         "MO_MINUTOS": g["MINUTOS_VALIDOS"].sum(),
         "MO_APONTAMENTOS": g.size(),
-        "MO_QTD_MANUTENTORES": g["MANUTENTOR"].nunique(),
-        "MO_MANUTENTORES": g["MANUTENTOR"].agg(lambda s: "; ".join(sorted(s.unique()))),
+        "MO_QTD_MANUTENTORES": gn.nunique(),
+        "MO_MANUTENTORES": gn.agg(lambda s: "; ".join(sorted(s.unique()))),
         "MO_PRIMEIRO_INICIO": g["INICIO"].min(),
         "MO_ULTIMO_TERMINO": g["TERMINO"].max(),
     }).reset_index()
@@ -870,7 +891,7 @@ def integrar_mao_de_obra(os_df: pd.DataFrame, ap: pd.DataFrame):
     d["MO_APONTAMENTOS"] = d["MO_APONTAMENTOS"].fillna(0).astype(int)
     d["MO_QTD_MANUTENTORES"] = d["MO_QTD_MANUTENTORES"].fillna(0).astype(int)
 
-    os_unico = os_df.drop_duplicates("ID")[[c for c in COLS_OS_NO_APONT if c in os_df.columns]]
+    os_unico = os_df.dropna(subset=["ID"]).drop_duplicates("ID")[[c for c in COLS_OS_NO_APONT if c in os_df.columns]]
     e = ap.merge(os_unico, on="ID", how="left", indicator=True)
     e["VINCULADA"] = e["_merge"] == "both"
     e = e.drop(columns="_merge")
@@ -947,7 +968,7 @@ def integrar_solicitacoes(os_df: pd.DataFrame, ss: pd.DataFrame):
     ate_fim = (d["FINALIZAÇÃO"] - d["SS_DATA"]).dt.total_seconds() / 86400
     d["SS_DIAS_ATE_FINALIZACAO"] = ate_fim.where(ate_fim >= 0)
 
-    os_unico = os_df.drop_duplicates("ID")[[c for c in COLS_OS_NO_APONT if c in os_df.columns]]
+    os_unico = os_df.dropna(subset=["ID"]).drop_duplicates("ID")[[c for c in COLS_OS_NO_APONT if c in os_df.columns]]
     e = ss.merge(os_unico, on="ID", how="left", indicator=True)
     e["VINCULADA"] = (e["_merge"] == "both") & e["ID"].notna()
     e = e.drop(columns="_merge")
@@ -970,8 +991,21 @@ def _padronizar_par(df_bruto, coluna_csv, destino, rotulo):
         num = pd.to_numeric(d[destino], errors="coerce").astype("Int64")
         d[destino] = num.astype(str).where(num.notna())
     else:
-        d[destino] = _limpar_texto(d[destino]).str.upper()
+        d[destino] = _limpar_texto(d[destino]).str.upper().str.replace(r"\s+", " ", regex=True).str.strip()
     return d.dropna().drop_duplicates().reset_index(drop=True)
+
+
+def _mapa_nomes(*series):
+    """Nome de manutentor escrito de formas diferentes (JOSÉ / JOSE) nas bases de mão de obra e de previstos
+    vira UMA grafia só (a acentuada; empate: a mais frequente). Chave = nome sem acento."""
+    cont = {}
+    for s in series:
+        if s is None:
+            continue
+        for n, q in s.dropna().astype(str).value_counts().items():
+            c = cont.setdefault(_norm(n), {})
+            c[n] = c.get(n, 0) + int(q)
+    return {k: max(v, key=lambda n: (n.upper() != _norm(n).upper(), v[n], n)) for k, v in cont.items()}
 
 
 def _juntar(s):
@@ -1270,10 +1304,27 @@ def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None,
     d["TEXTO_NLP"] = d["OBSERVAÇÃO ABERTURA"].fillna("") + " " + d["PLANO DE MANUTENÇÃO"].fillna("")
     d = classificar_texto_nlp(d, "TEXTO_NLP")
 
+    # Nomes de manutentor: as duas bases (mão de obra e previstos) passam a usar a MESMA grafia
+    par_prev, erro_prev_pad = None, None
+    if df_bruto_prev is not None and len(df_bruto_prev):
+        try:
+            par_prev = _padronizar_par(df_bruto_prev, "manutentor", "MANUTENTOR_PREVISTO", "manutentores previstos")
+        except Exception as e:
+            erro_prev_pad = e   # reportado no laço dos extras (a base de previstos é ignorada, como antes)
+    ap_pad = padronizar_mao_de_obra(df_bruto_mo) if (df_bruto_mo is not None and len(df_bruto_mo)) else None
+    _mapa = _mapa_nomes(ap_pad["MANUTENTOR"] if ap_pad is not None else None,
+                        par_prev["MANUTENTOR_PREVISTO"] if par_prev is not None else None)
+    if ap_pad is not None:
+        ap_pad["MANUTENTOR"] = ap_pad["MANUTENTOR"].map(lambda n: _mapa.get(_norm(n), n))
+        ap_pad = ap_pad.drop_duplicates(subset=["ID", "MANUTENTOR", "INICIO", "TERMINO"], keep="first").reset_index(drop=True)
+    if par_prev is not None:
+        par_prev["MANUTENTOR_PREVISTO"] = par_prev["MANUTENTOR_PREVISTO"].map(lambda n: _mapa.get(_norm(n), n))
+        par_prev = par_prev.drop_duplicates().reset_index(drop=True)
+
     # Mão de obra: liga a 2ª base (MaoDeObra.csv) pela chave ID (= idOrdemServico)
     ap = None
-    if df_bruto_mo is not None and len(df_bruto_mo):
-        d, ap = integrar_mao_de_obra(d, padronizar_mao_de_obra(df_bruto_mo))
+    if ap_pad is not None:
+        d, ap = integrar_mao_de_obra(d, ap_pad)
     else:
         d["MO_MINUTOS"] = 0.0
         d["MO_HORAS"] = 0.0
@@ -1325,7 +1376,12 @@ def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None,
         if bruto is None or not len(bruto):
             continue
         try:
-            par = _padronizar_par(bruto, col, destino, rotulo)
+            if destino == "MANUTENTOR_PREVISTO":
+                if erro_prev_pad is not None:
+                    raise erro_prev_pad
+                par = par_prev
+            else:
+                par = _padronizar_par(bruto, col, destino, rotulo)
             d = integrar(d.copy(), par)
             extras["orfaos"][rotulo] = int((~par["ID"].isin(d["ID"])).sum())
         except Exception as e:
@@ -1528,7 +1584,7 @@ def _anexar_dados_os(base: pd.DataFrame, d: pd.DataFrame, extras: list) -> pd.Da
     cols = ["ID"] + [c for c in extras if c in d.columns and c not in base.columns]
     if len(cols) == 1:
         return base
-    return base.merge(d.drop_duplicates("ID")[cols], on="ID", how="left")
+    return base.merge(d.dropna(subset=["ID"]).drop_duplicates("ID")[cols], on="ID", how="left")
 
 
 def montar_fontes_chat(d: pd.DataFrame, df_ap=None, df_ss=None) -> dict:
@@ -3161,7 +3217,7 @@ def _carregar(rotulo, arquivo_padrao, upload, url):
     mtime = os.path.getmtime(caminho) if caminho else 0
     return carregar_base(rotulo, url,
                          upload.getvalue() if upload is not None else None,
-                         upload.name if upload is not None else "", caminho, mtime)
+                         upload.name if upload is not None else "", caminho, mtime, _geracao_sync())
 
 
 df_bruto, origem_base, erro_base, quando_os = _carregar("OS", ARQUIVO_PADRAO, arq_os_up, _secret("BASE_OS_URL"))
