@@ -3509,10 +3509,32 @@ if st.session_state.aba_ativa == "dash":
     def _alternar_previstas_hoje():
         st.session_state["so_previstas_hoje"] = not st.session_state.get("so_previstas_hoje", False)
 
-    _b1, _b2 = st.columns([1, 3], vertical_alignment="center")
-    _b1.button(f"📅 Previstas para hoje ({_n_hoje})" if not _ativo_hoje else f"✖ Limpar filtro · hoje ({_n_hoje})",
-               key="btn_previstas_hoje", on_click=_alternar_previstas_hoje, use_container_width=True,
-               type="primary" if _ativo_hoje else "secondary",
+    # Cor indica o estado: verde = filtro ligado · âmbar = há OS para hoje · cinza = nenhuma
+    if _ativo_hoje:
+        _fundo, _borda, _texto = "#22C55E", "#86EFAC", "#052E16"
+        _rotulo = f"✅ Mostrando só hoje: **{_n_hoje}** · limpar ✖"
+    else:
+        _fundo, _borda, _texto = ("#F59E0B", "#FCD34D", "#1F1300") if _n_hoje else ("#16213A", "#475569", "#CBD5E1")
+        _rotulo = f"📅 Previstas para hoje **{_n_hoje}**"
+    st.markdown(f"""<style>
+    .st-key-btn_previstas_hoje button[data-testid] {{
+        background: {_fundo} !important; color: {_texto} !important; border: 2px solid {_borda} !important;
+        border-radius: 12px; min-height: 4rem; box-shadow: 0 0 14px {_fundo}66;
+    }}
+    .st-key-btn_previstas_hoje button:hover {{ filter: brightness(1.12); }}
+    .st-key-btn_previstas_hoje button:focus-visible {{ outline: 3px solid #fff; outline-offset: 2px; }}
+    .st-key-btn_previstas_hoje button p {{ font-size: 1.1rem !important; font-weight: 700; }}
+    .st-key-btn_previstas_hoje button strong {{
+        display: inline-block; margin-left: 6px; min-width: 2rem; padding: 0 8px;
+        border-radius: 999px; background: #fff; color: #0B1220; font-size: 1.25rem;
+    }}
+    /* dica ao passar o mouse: antes ficava clara sobre fundo branco */
+    [data-baseweb="tooltip"] > div, [data-testid="stTooltipContent"] {{ background: #16213A !important; }}
+    [data-testid="stTooltipContent"], [data-testid="stTooltipContent"] * {{ color: #F1F5F9 !important; }}
+    </style>""", unsafe_allow_html=True)
+
+    _b1, _b2 = st.columns([1.3, 3], vertical_alignment="center")
+    _b1.button(_rotulo, key="btn_previstas_hoje", on_click=_alternar_previstas_hoje, use_container_width=True,
                help="Mostra só as OS com execução prevista para hoje, respeitando os demais filtros.")
     if _ativo_hoje:
         _b2.caption(f"Filtrando OS com execução prevista em {_hoje_dia:%d/%m/%Y}.")
