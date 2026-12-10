@@ -3286,10 +3286,6 @@ st.sidebar.subheader("📂 Seleção de Unidade")
 unidades_base = base_total["UNIDADE"].value_counts().index.tolist()
 unidades_ok = unidades_permitidas_do_usuario(usuario_logado, unidades_base)
 
-if acesso_total:
-    faltas = nomes_sem_correspondencia(unidades_base)
-    if faltas:
-        with st.sidebar.expander("⚠️ Conferir permissões"):
             st.write("Nomes em [PERMISSOES] que não aparecem na base de OS:")
             for usuario, nomes in faltas.items():
                 st.text(f"{usuario}: {', '.join(nomes)}")
