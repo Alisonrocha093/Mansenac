@@ -3279,12 +3279,6 @@ if erro_ss_prep:
 
 for _erro in extras_prep["erros"]:
     st.warning(f"⚠️ {_erro}")
-if acesso_total and extras_prep["orfaos"]:
-    st.sidebar.caption(
-        f"🔗 OS com equipamento: {int((base_total['MAQ_QTD'] > 0).sum())} · com manutentor previsto: "
-        f"{int((base_total['PREV_QTD'] > 0).sum())} (de {len(base_total)}). Linhas sem OS correspondente: "
-        + ", ".join(f"{k}: {v}" for k, v in extras_prep["orfaos"].items()))
-
 # ---------- Unidades (coluna `unidade` do CSV) ----------
 st.sidebar.markdown("---")
 st.sidebar.subheader("📂 Seleção de Unidade")
@@ -3389,13 +3383,6 @@ if TEM_MO:
     if _opc_manut:
         manut_escolhidos = st.sidebar.multiselect("Filtrar por Manutentor", _opc_manut,
                                                   key=f"f_manut_{unidade_escolhida}", placeholder="Todos")
-if manut_escolhidos:
-    _alvo = {_norm(n) for n in manut_escolhidos}
-    def _tem(col):
-        return df[col].fillna("").map(lambda t: bool(_alvo & {_norm(x) for x in str(t).split("; ") if x}))
-    _n_prev = int(_tem("PREV_MANUTENTORES").sum())
-    _n_mo = int(_tem("MO_MANUTENTORES").sum())
-    st.sidebar.caption(f"👷 Na unidade: {_n_prev} OS como previsto · {_n_mo} OS com apontamento")
 _opc_solic = opcoes_solicitantes(df)
 if _opc_solic:
     solic_escolhidos = st.sidebar.multiselect("Filtrar por Solicitante", _opc_solic,
@@ -3414,21 +3401,15 @@ datas_ref = df[coluna_data].dropna()
 
 MESES_PT = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
             "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
-OPC_INTERVALO, OPC_TUDO = "Intervalo personalizado", "Todo o período"
+OPC_TUDO = "Todo o período"
 
-mes_atual = pd.Timestamp.today().to_period("M")
-meses = sorted(set(datas_ref.dt.to_period("M")) | {mes_atual}, reverse=True)
-mes_escolhido = st.sidebar.selectbox(
-    "Mês de referência", meses + [OPC_INTERVALO, OPC_TUDO],
-    index=meses.index(mes_atual),
-    format_func=lambda m: m if isinstance(m, str) else f"{MESES_PT[m.month - 1]}/{m.year}",
-    key=f"mes_ref_{coluna_data}_{unidade_escolhida}",
-)
+hoje_filtro = pd.Timestamp.today()
+anos = sorted({int(a) for a in datas_ref.dt.year} | {hoje_filtro.year}, reverse=True)
+usar_calendario = st.sidebar.toggle("Usar calendário (intervalo de datas)", key="usar_calendario")
 
 data_inicio = data_fim = None
-if isinstance(mes_escolhido, pd.Period):
-    data_inicio, data_fim = mes_escolhido.start_time.date(), mes_escolhido.end_time.date()
-elif mes_escolhido == OPC_INTERVALO:
+if usar_calendario:
+    mes_atual = hoje_filtro.to_period("M")
     periodo_selecionado = st.sidebar.date_input(
         "Selecione o intervalo (Início / Fim):",
         value=(mes_atual.start_time.date(), mes_atual.end_time.date()),
@@ -3440,6 +3421,16 @@ elif mes_escolhido == OPC_INTERVALO:
     else:
         st.sidebar.info("Selecione também a data final.")
         st.stop()
+else:
+    col_ano, col_mes = st.sidebar.columns([2, 3])
+    ano_sel = col_ano.selectbox("Ano", anos + ["Todos"], index=anos.index(hoje_filtro.year), key="filtro_ano")
+    mes_sel = col_mes.selectbox("Mês", range(13), index=hoje_filtro.month, key="filtro_mes",
+                                format_func=lambda m: MESES_PT[m - 1] if m else "Todos",
+                                disabled=ano_sel == "Todos")
+    if ano_sel != "Todos":
+        inicio = pd.Period(year=ano_sel, month=mes_sel or 1, freq="M")
+        fim = inicio if mes_sel else pd.Period(year=ano_sel, month=12, freq="M")
+        data_inicio, data_fim = inicio.start_time.date(), fim.end_time.date()
 
 if data_inicio is not None:
     incluir_sem_data = st.sidebar.checkbox(f"Incluir OS sem data ({base_data.lower()})", value=False,
@@ -3452,7 +3443,6 @@ if data_inicio is not None:
     periodo_filtro_txt = f"{data_inicio:%d/%m/%Y} a {data_fim:%d/%m/%Y}"
 else:
     periodo_filtro_txt = OPC_TUDO
-st.sidebar.caption(f"📌 {base_data}: {periodo_filtro_txt}")
 
 # Os gráficos mensais passam a usar a MESMA data do filtro (antes usavam sempre a abertura)
 df_filtrado_dashboard = df_filtrado_dashboard.copy()
