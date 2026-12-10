@@ -3120,11 +3120,7 @@ st.sidebar.title("⚙️ Configurações")
 _c_user, _c_sair = st.sidebar.columns([3, 2], vertical_alignment="center")
 _c_user.markdown(f"👤 **{st.session_state.get('usuario_atual', 'Usuário')}**")
 if _c_sair.button("🚪 Sair", use_container_width=True, type="secondary"):
-    st.session_state.autenticado = False
-    st.session_state.usuario_atual = ""
-    st.session_state.precisa_trocar_senha = False
-    st.session_state.pop("unidade_sel", None)
-    st.session_state.pop("relatorio_gerado", None)
+    st.session_state.clear()   # chat, relatórios e filtros não podem passar para o próximo login
     st.rerun()
 
 with st.sidebar.expander("🔑 Alterar minha senha"):
@@ -3178,8 +3174,25 @@ def unidades_permitidas_do_usuario(usuario, todas):
     acesso = _acesso_bruto(usuario)
     if "*" in acesso:
         return list(todas)
-    liberadas = {_norm(a) for a in acesso}
-    return [u for u in todas if _norm(u) in liberadas]
+    liberadas = {_chave_unidade(a) for a in acesso}
+    return [u for u in todas if _chave_unidade(u) in liberadas]
+
+
+def _chave_unidade(nome):
+    """Ignora acentos, maiúsculas e espaços repetidos ao comparar nomes de unidade."""
+    return " ".join(_norm(nome).split())
+
+
+def nomes_sem_correspondencia(todas):
+    """{usuario: [nomes em [PERMISSOES] que não existem na coluna unidade]}."""
+    try:
+        usuarios = list(st.secrets["PERMISSOES"])
+    except Exception:
+        return {}
+    existentes = {_chave_unidade(u) for u in todas}
+    faltas = {u: [n for n in _acesso_bruto(u) if n != "*" and _chave_unidade(n) not in existentes]
+              for u in usuarios}
+    return {u: n for u, n in faltas.items() if n}
 
 
 usuario_logado = st.session_state.get("usuario_atual", "")
@@ -3278,6 +3291,16 @@ st.sidebar.subheader("📂 Seleção de Unidade")
 
 unidades_base = base_total["UNIDADE"].value_counts().index.tolist()
 unidades_ok = unidades_permitidas_do_usuario(usuario_logado, unidades_base)
+
+if acesso_total:
+    faltas = nomes_sem_correspondencia(unidades_base)
+    if faltas:
+        with st.sidebar.expander("⚠️ Conferir permissões"):
+            st.write("Nomes em [PERMISSOES] que não aparecem na base de OS:")
+            for usuario, nomes in faltas.items():
+                st.text(f"{usuario}: {', '.join(nomes)}")
+            st.write("Unidades existentes na base:")
+            st.text("\n".join(sorted(map(str, unidades_base))))
 
 if not unidades_ok:
     st.error("🔒 Seu usuário não tem nenhuma unidade liberada. Peça ao administrador para configurar o acesso "
