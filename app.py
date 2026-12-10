@@ -3286,12 +3286,6 @@ st.sidebar.subheader("📂 Seleção de Unidade")
 unidades_base = base_total["UNIDADE"].value_counts().index.tolist()
 unidades_ok = unidades_permitidas_do_usuario(usuario_logado, unidades_base)
 
-            st.write("Nomes em [PERMISSOES] que não aparecem na base de OS:")
-            for usuario, nomes in faltas.items():
-                st.text(f"{usuario}: {', '.join(nomes)}")
-            st.write("Unidades existentes na base:")
-            st.text("\n".join(sorted(map(str, unidades_base))))
-
 if not unidades_ok:
     st.error("🔒 Seu usuário não tem nenhuma unidade liberada. Peça ao administrador para configurar o acesso "
              "([PERMISSOES] no secrets, usando os nomes da coluna unidade do CSV).")
