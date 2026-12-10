@@ -2767,6 +2767,7 @@ def _abrir_unidade(nome):
     """Callback do botão do card: seleciona a unidade na barra lateral e abre o Dashboard Geral."""
     st.session_state["unidade_sel"] = nome
     st.session_state.aba_ativa = "dash"
+    st.session_state["_rolar_topo"] = True
     st.session_state.pop("relatorio_gerado", None)
     st.session_state.termo_pesquisa = ""
 
@@ -2788,7 +2789,8 @@ def renderizar_painel_unidades(base_perm, unidades):
     data_ini = data_fim = None
     with c1:
         if not datas.empty:
-            padrao = (datas.min().date(), datas.max().date())
+            _ano_hoje = pd.Timestamp.today().year
+            padrao = (pd.Timestamp(_ano_hoje, 1, 1).date(), pd.Timestamp(_ano_hoje, 12, 31).date())
             periodo = st.date_input("Período (data de abertura da OS)", value=padrao, format="DD/MM/YYYY")
             data_ini, data_fim = periodo if isinstance(periodo, tuple) and len(periodo) == 2 else padrao
         else:
@@ -3334,6 +3336,7 @@ if st.session_state.get("aba_ativa") == "unidades":
 df = (base_perm if unidade_escolhida == VISAO_GERAL else base_perm[base_perm["UNIDADE"] == unidade_escolhida]).copy()
 if st.session_state.get("_unidade_ant") != unidade_escolhida:
     st.session_state["_unidade_ant"] = unidade_escolhida
+    st.session_state["_rolar_topo"] = True
     st.session_state["item_pareto_ativo"] = None
     st.session_state["select_item_pareto_direto"] = "-- Ou selecione o item aqui --"
 if df.empty:
@@ -3414,7 +3417,7 @@ if usar_calendario:
 else:
     col_ano, col_mes = st.sidebar.columns([2, 3])
     ano_sel = col_ano.selectbox("Ano", anos + ["Todos"], index=anos.index(hoje_filtro.year), key="filtro_ano")
-    mes_sel = col_mes.selectbox("Mês", range(13), index=hoje_filtro.month, key="filtro_mes",
+    mes_sel = col_mes.selectbox("Mês", range(13), index=0, key="filtro_mes",
                                 format_func=lambda m: MESES_PT[m - 1] if m else "Todos",
                                 disabled=ano_sel == "Todos")
     if ano_sel != "Todos":
@@ -3508,6 +3511,26 @@ def barras_top(serie, titulo_key, cor, n=8, altura=320, texto_fn=None):
 # CONTEÚDO DE CADA SEÇÃO
 # ==========================================
 if st.session_state.aba_ativa == "dash":
+    if st.session_state.pop("_rolar_topo", False):
+        import streamlit.components.v1 as _components
+        _components.html(
+            f"""<script>/* {time.time()} */
+            const _sobe = () => {{
+              const d = window.parent.document;
+              ['[data-testid="stMain"]','[data-testid="stAppViewContainer"]','section.main','.main']
+                .forEach(q => {{ const e = d.querySelector(q); if (e) e.scrollTo({{top: 0, behavior: 'instant'}}); }});
+              window.parent.scrollTo(0, 0);
+            }};
+            _sobe(); setTimeout(_sobe, 150); setTimeout(_sobe, 500); setTimeout(_sobe, 1200);
+            </script>""", height=0)
+
+    # ---------- Unidade selecionada em destaque no topo ----------
+    st.markdown(
+        f'<div style="display:inline-block;margin:0 0 10px;padding:6px 16px;border-radius:999px;'
+        f'background:rgba(96,165,250,.16);border:1px solid #60A5FA;color:#F1F5F9;font-weight:700;'
+        f'font-size:1.05rem;">🏢 {_esc(unidade_escolhida)}</div>',
+        unsafe_allow_html=True)
+
     # ---------- Botão: OS previstas para hoje (execução prevista = data de hoje) ----------
     _hoje_dia = pd.Timestamp.today().normalize()
     _mask_hoje = df_filtrado_dashboard["EXEC. PREVISTA"].dt.normalize() == _hoje_dia
