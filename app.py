@@ -3412,32 +3412,51 @@ base_data = st.sidebar.radio("Período baseado em", list(OPCOES_DATA), key="base
 coluna_data = OPCOES_DATA[base_data]
 datas_ref = df[coluna_data].dropna()
 
-if not datas_ref.empty:
-    data_minima, data_maxima = datas_ref.min(), datas_ref.max()
+MESES_PT = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+            "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
+OPC_INTERVALO, OPC_TUDO = "Intervalo personalizado", "Todo o período"
+
+mes_atual = pd.Timestamp.today().to_period("M")
+meses = sorted(set(datas_ref.dt.to_period("M")) | {mes_atual}, reverse=True)
+mes_escolhido = st.sidebar.selectbox(
+    "Mês de referência", meses + [OPC_INTERVALO, OPC_TUDO],
+    index=meses.index(mes_atual),
+    format_func=lambda m: m if isinstance(m, str) else f"{MESES_PT[m.month - 1]}/{m.year}",
+    key=f"mes_ref_{coluna_data}_{unidade_escolhida}",
+)
+
+data_inicio = data_fim = None
+if isinstance(mes_escolhido, pd.Period):
+    data_inicio, data_fim = mes_escolhido.start_time.date(), mes_escolhido.end_time.date()
+elif mes_escolhido == OPC_INTERVALO:
     periodo_selecionado = st.sidebar.date_input(
-        label="Selecione o intervalo (Início / Fim):",
-        value=(data_minima.date(), data_maxima.date()),
-        min_value=data_minima.date(),
-        max_value=data_maxima.date(),
+        "Selecione o intervalo (Início / Fim):",
+        value=(mes_atual.start_time.date(), mes_atual.end_time.date()),
         format="DD/MM/YYYY",
         key=f"periodo_{coluna_data}_{unidade_escolhida}",
     )
-
     if isinstance(periodo_selecionado, tuple) and len(periodo_selecionado) == 2:
         data_inicio, data_fim = periodo_selecionado
+    else:
+        st.sidebar.info("Selecione também a data final.")
+        st.stop()
 
-        # Só filtra se o usuário estreitou o intervalo; com o período completo, nenhuma OS é descartada
-        if (data_inicio, data_fim) != (data_minima.date(), data_maxima.date()):
-            incluir_sem_data = st.sidebar.checkbox(f"Incluir OS sem data ({base_data.lower()})", value=True)
-            datas = df_filtrado_dashboard[coluna_data]
-            mask_periodo = (datas.dt.date >= data_inicio) & (datas.dt.date <= data_fim)
-            if incluir_sem_data:
-                mask_periodo = mask_periodo | datas.isna()
-            df_filtrado_dashboard = df_filtrado_dashboard[mask_periodo].copy()
-
-        st.sidebar.success(f"Período: {data_inicio.strftime('%d/%m/%Y')} até {data_fim.strftime('%d/%m/%Y')}")
+if data_inicio is not None:
+    incluir_sem_data = st.sidebar.checkbox(f"Incluir OS sem data ({base_data.lower()})", value=False,
+                                           key="incluir_os_sem_data")
+    datas = df_filtrado_dashboard[coluna_data]
+    mask_periodo = (datas.dt.date >= data_inicio) & (datas.dt.date <= data_fim)
+    if incluir_sem_data:
+        mask_periodo = mask_periodo | datas.isna()
+    df_filtrado_dashboard = df_filtrado_dashboard[mask_periodo].copy()
+    periodo_filtro_txt = f"{data_inicio:%d/%m/%Y} a {data_fim:%d/%m/%Y}"
 else:
-    st.sidebar.info(f"Coluna de data ('{coluna_data}') sem valores nesta unidade.")
+    periodo_filtro_txt = OPC_TUDO
+st.sidebar.caption(f"📌 {base_data}: {periodo_filtro_txt}")
+
+# Os gráficos mensais passam a usar a MESMA data do filtro (antes usavam sempre a abertura)
+df_filtrado_dashboard = df_filtrado_dashboard.copy()
+df_filtrado_dashboard["MES_REF"] = df_filtrado_dashboard[coluna_data].dt.to_period("M").dt.to_timestamp()
 
 # ==========================================
 # NAVEGAÇÃO POR BOTÕES (COM LIMPEZA DE ESTADO)
@@ -3463,6 +3482,15 @@ def _fechar_pareto_cb():
 def _trocar_eixo_cb():
     _limpar_pareto_ao_trocar_eixo()
     _nova_geracao_top10()
+
+
+def eixo_mensal(fig):
+    """Eixo X com um rótulo por mês existente nos dados (sem meses vizinhos nem rótulos repetidos)."""
+    meses_fig = sorted({pd.Timestamp(v) for t in fig.data for v in t.x})
+    for t in fig.data:
+        t.x = [pd.Timestamp(v).strftime("%m/%Y") for v in t.x]
+    fig.update_xaxes(type="category", categoryorder="array",
+                     categoryarray=[m.strftime("%m/%Y") for m in meses_fig], title_text="")
 
 
 def barras_valores(serie, key, cor, fmt_fn, altura=340):
@@ -3614,14 +3642,10 @@ if st.session_state.aba_ativa == "dash":
     filtros_txt = (" · " + " · ".join(_esc(t) for t in _filtros_ativos)) if _filtros_ativos else ""
 
     # ---------- Faixa executiva ----------
-    if d["ABERTO EM"].notna().any():
-        periodo_txt = f"{d['ABERTO EM'].min():%d/%m/%Y} a {d['ABERTO EM'].max():%d/%m/%Y}"
-    else:
-        periodo_txt = "—"
     st.markdown(
         f'<div class="hero"><div>'
         f'<div class="hero-title">Painel Executivo da Manutenção</div>'
-        f'<div class="hero-sub">{_esc(unidade_escolhida)} · Abertura: {periodo_txt}{filtros_txt}</div></div>'
+        f'<div class="hero-sub">{_esc(unidade_escolhida)} · {base_data}: {periodo_filtro_txt}{filtros_txt}</div></div>'
         f'<div class="hero-badge">{fmt_int(total_os)} OS no período</div></div>',
         unsafe_allow_html=True)
 
@@ -3769,7 +3793,7 @@ if st.session_state.aba_ativa == "dash":
                                marker=dict(size=7), secondary_y=True)
             estilizar(fig_ev, 360)
             fig_ev.update_layout(barmode="stack")
-            fig_ev.update_xaxes(tickformat="%m/%Y")
+            eixo_mensal(fig_ev)
             fig_ev.update_yaxes(title_text="OS", secondary_y=False)
             fig_ev.update_yaxes(range=[0, 105], ticksuffix="%", showgrid=False, secondary_y=True)
             mostrar(fig_ev, key="dash_evolucao")
@@ -3800,7 +3824,7 @@ if st.session_state.aba_ativa == "dash":
                         color_discrete_sequence=px.colors.qualitative.Set2)
         estilizar(fig_mt, 320)
         fig_mt.update_layout(barmode="stack")
-        fig_mt.update_xaxes(tickformat="%m/%Y", title_text="")
+        eixo_mensal(fig_mt)
         fig_mt.update_yaxes(title_text="OS")
         mostrar(fig_mt, key="dash_mes_tipo")
 
@@ -3911,7 +3935,7 @@ if st.session_state.aba_ativa == "dash":
             fig_cm.add_bar(x=cm["MES_REF"], y=cm["CUSTO_MOE"], name="Mão de obra externa", marker_color=PALETA["laranja"])
             estilizar(fig_cm, 340)
             fig_cm.update_layout(barmode="stack")
-            fig_cm.update_xaxes(tickformat="%m/%Y")
+            eixo_mensal(fig_cm)
             fig_cm.update_yaxes(tickprefix="R$ ", tickformat=",.0f")
             mostrar(fig_cm, key="dash_custo_mensal")
         with c2:
@@ -3946,13 +3970,16 @@ if st.session_state.aba_ativa == "dash":
             m1, m2 = st.columns([2, 1])
             with m1:
                 titulo_grafico("Horas por mês e tipo de manutenção", "Horas apontadas no mês de início do apontamento")
-                hm = (ap_d.dropna(subset=["MES_REF"]).groupby(["MES_REF", "TIPO DE MANUTENÇÃO"])["HORAS"]
+                ap_graf = ap_d.dropna(subset=["MES_REF"])
+                if data_inicio is not None:
+                    ap_graf = ap_graf[(ap_graf["INICIO"].dt.date >= data_inicio) & (ap_graf["INICIO"].dt.date <= data_fim)]
+                hm = (ap_graf.groupby(["MES_REF", "TIPO DE MANUTENÇÃO"])["HORAS"]
                       .sum().reset_index())
                 fig_hm2 = px.bar(hm, x="MES_REF", y="HORAS", color="TIPO DE MANUTENÇÃO",
                                  color_discrete_sequence=px.colors.qualitative.Set2)
                 estilizar(fig_hm2, 360)
                 fig_hm2.update_layout(barmode="stack")
-                fig_hm2.update_xaxes(tickformat="%m/%Y", title_text="")
+                eixo_mensal(fig_hm2)
                 fig_hm2.update_yaxes(title_text="Horas")
                 mostrar(fig_hm2, key="dash_mo_mes")
             with m2:
