@@ -3508,6 +3508,8 @@ if st.session_state.aba_ativa == "dash":
 
     def _alternar_previstas_hoje():
         st.session_state["so_previstas_hoje"] = not st.session_state.get("so_previstas_hoje", False)
+        if st.session_state["so_previstas_hoje"]:
+            st.session_state["visao_detalhe"] = "Todas as OS"   # evita abrir em outra visão (ex.: Atrasadas)
 
     # Cor indica o estado: verde = filtro ligado · âmbar = há OS para hoje · cinza = nenhuma
     if _ativo_hoje:
@@ -3545,7 +3547,9 @@ if st.session_state.aba_ativa == "dash":
     # Detalhamento das OS passa a ficar junto do botão de previstas para hoje
     with _b2:
         # ---------- Detalhamento das OS, junto ao botão de previstas para hoje ----------
-        with st.expander("Abrir tabela detalhada", expanded=False):
+        # o título muda junto com o filtro, o que faz a tabela abrir ao clicar e fechar ao limpar
+        _titulo_tab = f"OS programadas para hoje ({_hoje_dia:%d/%m/%Y})" if _ativo_hoje else "Abrir tabela detalhada"
+        with st.expander(_titulo_tab, expanded=_ativo_hoje):
             visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Pendentes / Abertas", "Canceladas"]
             if TEM_CUSTO:
                 visoes.append("Custos (comparativo)")
@@ -3554,6 +3558,8 @@ if st.session_state.aba_ativa == "dash":
             visao = st.radio("Visão", visoes, horizontal=True, key="visao_detalhe")
             base_det = d
             cols_sel = _colunas_exibicao(d)
+            if _ativo_hoje and "EXEC. PREVISTA" not in cols_sel:
+                cols_sel = list(cols_sel) + ["EXEC. PREVISTA"]
             if visao.startswith("Corretivas"):
                 base_det = d[d[col_tipo_servico].str.contains("CORRETIVA", na=False)]
                 cols_sel = ["CÓDIGO", "UNIDADE", "ABERTO EM", "STATUS", "TIPO DE FALHA", "SINTOMA", "CAUSA DO DEFEITO",
