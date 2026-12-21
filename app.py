@@ -1331,9 +1331,9 @@ def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None,
     res = (d["FINALIZAÇÃO"] - d["ABERTO EM"]).dt.total_seconds() / 86400
     d["TEMPO_RESOLUCAO_DIAS"] = res.where(res >= 0)
 
-    # Atrasada = ainda não concluída/cancelada e com execução prevista já vencida
-    aberta = d["STATUS_GRUPO"].isin(["Pendentes / Abertas", "Programadas"])
-    d["ATRASADA"] = aberta & (d["EXEC. PREVISTA"] < hoje)
+    # Atrasada = OS PENDENTE / ABERTA com execução prevista já vencida (as Programadas não entram na conta)
+    pendente = d["STATUS_GRUPO"] == "Pendentes / Abertas"
+    d["ATRASADA"] = pendente & (d["EXEC. PREVISTA"] < hoje)
     d["DIAS_ATRASO"] = (hoje - d["EXEC. PREVISTA"]).dt.days.where(d["ATRASADA"])
     d["IDADE_DIAS"] = (hoje - d["ABERTO EM"]).dt.days.where(d["STATUS_GRUPO"] == "Pendentes / Abertas")
 
@@ -1504,7 +1504,7 @@ def gerar_relatorio_ia(termo: str, df_filtrado: pd.DataFrame, api_key: str) -> s
     if df_filtrado["UNIDADE"].nunique() > 1:
         contexto.append(f"Unidades: {_top_dict(df_filtrado['UNIDADE'], 10)}")
     n_atr = int(df_filtrado["ATRASADA"].sum())
-    contexto.append(f"OS atrasadas (execução prevista vencida e não concluídas): {n_atr}")
+    contexto.append(f"OS atrasadas (pendentes com execução prevista vencida): {n_atr}")
     if df_filtrado["TEMPO_RESOLUCAO_DIAS"].notna().any():
         contexto.append(f"Tempo médio de resolução (abertura→finalização): {df_filtrado['TEMPO_RESOLUCAO_DIAS'].mean():.1f} dias")
     if df_filtrado["CUSTO_TOT"].sum() > 0:
@@ -1718,7 +1718,7 @@ def montar_estatisticas_globais(d: pd.DataFrame, ap=None, topo: int = 10) -> str
                 partes.append(f"Top {rotulo}: {r}")
 
     if "ATRASADA" in d.columns:
-        partes.append(f"OS atrasadas (execução prevista vencida e não concluídas): {int(d['ATRASADA'].sum())}")
+        partes.append(f"OS atrasadas (pendentes com execução prevista vencida): {int(d['ATRASADA'].sum())}")
     if "CUSTO_TOT" in d.columns and d["CUSTO_TOT"].sum() > 0:
         partes.append(f"Custo total de materiais: {formatar_moeda_br(d['CUSTO_MAT'].sum())}")
         partes.append(f"Custo total de mão de obra externa: {formatar_moeda_br(d['CUSTO_MOE'].sum())}")
@@ -2615,7 +2615,7 @@ def gerar_destaques(d: pd.DataFrame, col_foco=None) -> list:
         itens.append(f"⏳ <b>{n30}</b> OS pendentes há mais de 30 dias")
     n_atr = int(d["ATRASADA"].sum())
     if n_atr:
-        itens.append(f"🚨 <b>{n_atr}</b> OS atrasadas (execução prevista vencida)")
+        itens.append(f"🚨 <b>{n_atr}</b> OS pendentes atrasadas (execução prevista vencida)")
     if d["CUSTO_TOT"].sum() > 0:
         c = d.groupby("CATEGORIA_NLP")["CUSTO_TOT"].sum().sort_values(ascending=False)
         itens.append(f"💰 Maior custo: <b>{_esc(str(c.index[0]))}</b> ({moeda_curta(c.iloc[0])})")
@@ -2888,7 +2888,7 @@ def renderizar_painel_unidades(base_perm, unidades):
                             f"Mat. {moeda_curta(geral['mat'])} · MO {moeda_curta(geral['moe'])}")
                    if TEM_CUSTO else
                    card_kpi("Atrasadas", _fmt_int(geral["atras"]), PALETA["vermelho"],
-                            "execução prevista vencida"))
+                            "pendentes com execução vencida"))
     cards = [
         card_kpi("Unidades monitoradas", _fmt_int(n_ativas), PALETA["azul"],
                  f"{n_crit} em situação crítica" if n_crit else "nenhuma em situação crítica"),
@@ -3065,7 +3065,7 @@ def renderizar_painel_unidades(base_perm, unidades):
 
         g5, g6 = st.columns(2)
         with g5:
-            titulo_grafico("OS atrasadas", "Execução prevista vencida e ainda não concluídas")
+            titulo_grafico("OS atrasadas", "Pendentes com execução prevista vencida")
             ordenado = sorted(comp, key=lambda r: r["m"]["atras"])
             if sum(r["m"]["atras"] for r in ordenado) > 0:
                 fig = _barras_horizontais(
@@ -3731,7 +3731,7 @@ if st.session_state.aba_ativa == "dash":
         card_kpi("Concluídas", fmt_int(n_conc), PALETA["verde"], f"{pct_conc:.1f}% do total".replace(".", ",")),
         card_kpi("Backlog", fmt_int(n_pend), PALETA["roxo"], f"{fmt_int(n_prog)} programadas"),
         card_kpi("Canceladas", fmt_int(n_canc), PALETA["cinza"], f"{n_canc / total_os * 100:.1f}% do total".replace(".", ",")),
-        card_kpi("Atrasadas", fmt_int(n_atras), PALETA["vermelho"], "execução prevista vencida"),
+        card_kpi("Atrasadas", fmt_int(n_atras), PALETA["vermelho"], "pendentes com execução vencida"),
         card_kpi("Prioridade ALTA em aberto", fmt_int(n_alta), PALETA["laranja"], "pendentes + programadas"),
         card_kpi("Corretivas emergenciais", fmt_int(n_emerg), PALETA["vermelho"],
                  f"{n_emerg / total_os * 100:.1f}% do total".replace(".", ",")),
