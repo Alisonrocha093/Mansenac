@@ -9,7 +9,7 @@ Gerenciador de OS & Relatórios IA  —  duas bases correlacionadas (OrdemServic
   A base de solicitações é opcional (sem ela o app abre normalmente).
 • As bases de OS e mão de obra são ligadas por   MaoDeObra[Column1.idOrdemServico] = OrdemServico[Column1.idOrdemServico].
   Os apontamentos são AGREGADOS por OS antes da junção (1 OS continua sendo 1 linha → contagens e KPIs não inflam).
-• As unidades do Senac vêm da coluna  OrdemServico[Column1.unidade]  (a mão de obra herda a unidade da OS).
+• As unidades do Senac vêm da coluna  OrdemServico[Column1.unidade]  agrupadas pelo NOME FINAL (ex.: "TERREO ESCOLA TÉCNICA" → "ESCOLA TÉCNICA"; a mão de obra herda a unidade da OS).
 • Fontes de dados (a ordem vale para CADA arquivo):
     1) arquivo enviado na barra lateral (apenas usuários com acesso total "*")
     2) link de compartilhamento do OneDrive/SharePoint em st.secrets (BASE_OS_URL / BASE_MO_URL)
@@ -525,9 +525,29 @@ COLUNAS_TEXTO = ["STATUS", "TIPO DE MANUTENÇÃO", "SOLICITANTE", "UNIDADE", "PR
                  "SINTOMA", "CAUSA DO DEFEITO", "SOLUÇÃO DO DEFEITO", "OBSERVAÇÃO ABERTURA",
                  "PLANO DE MANUTENÇÃO"]
 
-# Se quiser juntar nomes de unidade diferentes numa só, preencha aqui. Ex.:
-#   UNIDADE_ALIAS = {"HOTEL ESCOLA - SENAC - BARREIRA ROXA": "HOTEL"}
-UNIDADE_ALIAS = {}
+# ---------- AGRUPAMENTO DAS OS POR UNIDADE (pelo NOME FINAL) ----------
+# No CSV, a coluna unidade traz "setor + unidade" (ex.: "HOTEL 1º ANDAR HOTEL BARREIRA ROXA",
+# "TERREO ESCOLA TÉCNICA", "TÉRREO CEP ALECRIM"). A unidade de verdade é o NOME FINAL do texto:
+# o app compara o final do nome com a lista abaixo (a mais longa primeiro) e agrupa tudo na unidade.
+# O texto original continua disponível na coluna "LOCAL / SETOR".
+# Para criar uma nova unidade agrupável, basta incluir o nome final aqui.
+UNIDADES_FINAIS = [
+    "ESCOLA TÉCNICA MOSSORÓ",
+    "HOTEL BARREIRA ROXA",
+    "ESCOLA BARREIRA ROXA",
+    "ESCOLA TÉCNICA",
+    "CEP ZONA NORTE",
+    "CEP ZONA SUL",
+    "CEP ALECRIM",
+    "CEP ASSÚ",
+    "CEP CAICÓ",
+]
+
+# Nomes que não terminam com o nome da unidade (exceções manuais): "nome no CSV" -> "unidade"
+UNIDADE_ALIAS = {
+    "HOTEL ESCOLA - SENAC - BARREIRA ROXA": "HOTEL BARREIRA ROXA",
+    "ÁREA INTERNA JARDIM": "HOTEL BARREIRA ROXA",   # OS abertas por "ALISON HOTEL" (plano de quadros elétricos)
+}
 
 # Colunas de custo são OPCIONAIS (o CSV atual não as possui). Se existirem, os gráficos de custo aparecem.
 ALIAS_EXTRAS = {
@@ -541,6 +561,22 @@ def _norm(txt) -> str:
     """minúsculas e sem acentos (para 'manutenção' casar com 'manutencao')."""
     t = unicodedata.normalize("NFKD", str(txt))
     return "".join(ch for ch in t if not unicodedata.combining(ch)).lower().strip()
+
+def agrupar_unidade(nome):
+    """'HOTEL 1º ANDAR HOTEL BARREIRA ROXA' -> 'HOTEL BARREIRA ROXA' (agrupa pelo nome final da unidade).
+    Sem correspondência, devolve o próprio nome (ex.: 'CARRETA DE INFORMATICA')."""
+    if not isinstance(nome, str):
+        return nome
+    n = " ".join(nome.split())
+    if n in UNIDADE_ALIAS:
+        return UNIDADE_ALIAS[n]
+    chave = " ".join(_norm(n).split())
+    for u in sorted(UNIDADES_FINAIS, key=len, reverse=True):
+        if chave.endswith(" ".join(_norm(u).split())):
+            return u
+    m = re.search(r"\bCEP\s+\S.*$", n.upper())      # qualquer outra "CEP <nome>" nova
+    return m.group(0).strip() if m else n
+
 
 def formatar_moeda_br(valor):
     try:
@@ -802,7 +838,8 @@ def padronizar_base(df_bruto: pd.DataFrame) -> pd.DataFrame:
     for c in ["STATUS", "TIPO DE MANUTENÇÃO", "UNIDADE", "PRIORIDADE"]:
         d[c] = d[c].str.upper()
     d["UNIDADE"] = d["UNIDADE"].str.replace(r"\s+", " ", regex=True).str.strip()   # "CEP  ZONA NORTE" = "CEP ZONA NORTE"
-    d["UNIDADE"] = d["UNIDADE"].map(lambda x: UNIDADE_ALIAS.get(x, x) if isinstance(x, str) else x)
+    d["LOCAL / SETOR"] = d["UNIDADE"]                       # texto original (ex.: "HOTEL 1º ANDAR HOTEL BARREIRA ROXA")
+    d["UNIDADE"] = d["UNIDADE"].map(agrupar_unidade)         # unidade pelo nome final (ex.: "HOTEL BARREIRA ROXA")
     d["UNIDADE"] = d["UNIDADE"].fillna("SEM UNIDADE")
     d["STATUS"] = d["STATUS"].fillna("NÃO INFORMADO")
     d["TIPO DE MANUTENÇÃO"] = d["TIPO DE MANUTENÇÃO"].fillna("NÃO INFORMADO")
@@ -3176,7 +3213,8 @@ def unidades_permitidas_do_usuario(usuario, todas):
     acesso = _acesso_bruto(usuario)
     if "*" in acesso:
         return list(todas)
-    liberadas = {_chave_unidade(a) for a in acesso}
+    # aceita tanto o nome da unidade quanto um nome antigo de setor (ex.: "TERREO ESCOLA TÉCNICA" libera "ESCOLA TÉCNICA")
+    liberadas = {_chave_unidade(a) for a in acesso} | {_chave_unidade(agrupar_unidade(a)) for a in acesso}
     return [u for u in todas if _chave_unidade(u) in liberadas]
 
 
@@ -3192,7 +3230,8 @@ def nomes_sem_correspondencia(todas):
     except Exception:
         return {}
     existentes = {_chave_unidade(u) for u in todas}
-    faltas = {u: [n for n in _acesso_bruto(u) if n != "*" and _chave_unidade(n) not in existentes]
+    faltas = {u: [n for n in _acesso_bruto(u) if n != "*" and _chave_unidade(n) not in existentes
+                 and _chave_unidade(agrupar_unidade(n)) not in existentes]
               for u in usuarios}
     return {u: n for u, n in faltas.items() if n}
 
