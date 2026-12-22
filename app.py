@@ -96,10 +96,29 @@ st.markdown("""
     [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"] {
         background: #2563EB !important; color: #fff !important; border: 1px solid #3B82F6 !important;
     }
-    [data-testid="stAlert"] {
-        background: rgba(96,165,250,.12) !important; border: 1px solid rgba(96,165,250,.30); border-radius: 10px;
+    /* ---------- Avisos: cor própria por tipo, destacada do fundo ---------- */
+    [data-testid="stAlert"] { background: transparent !important; border: 0 !important; }
+    [data-testid="stAlertContainer"] {
+        background: #1E3A8A !important; border: 1px solid #60A5FA; border-left: 6px solid #60A5FA;
+        border-radius: 10px; box-shadow: 0 4px 14px rgba(0,0,0,.45);
     }
-    [data-testid="stAlert"] * { color: var(--text) !important; }
+    [data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) {
+        background: #14532D !important; border-color: #4ADE80;
+    }
+    [data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) {
+        background: #713F12 !important; border-color: #FACC15;
+    }
+    [data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) {
+        background: #7F1D1D !important; border-color: #F87171;
+    }
+    [data-testid="stAlert"] * { color: #FFFFFF !important; }
+
+    /* ---------- Dicas (tooltips) e janelas de diálogo ---------- */
+    [data-baseweb="tooltip"] > div, [data-testid="stTooltipContent"] { background: #25365C !important; }
+    [data-baseweb="tooltip"] > div { border: 1px solid #60A5FA; border-radius: 8px; }
+    [data-testid="stTooltipContent"], [data-testid="stTooltipContent"] * { color: #FFFFFF !important; }
+    [data-testid="stDialog"] [role="dialog"] { background: #1B2A4A !important; border: 1px solid #60A5FA; }
+    [data-testid="stDialog"] [role="dialog"] * { color: #F1F5F9; }
     [data-baseweb="select"] * { color: var(--text) !important; }
     [data-baseweb="popover"], [data-baseweb="popover"] > div, [data-baseweb="menu"], [data-baseweb="popover"] ul {
         background: var(--surface) !important;
@@ -1440,6 +1459,85 @@ def exportar_formato_csv(d: pd.DataFrame) -> bytes:
             out[c] = out[c].dt.strftime("%Y-%m-%dT%H:%M:%S")
     out.columns = [f"{PREFIXO_CSV}{COLUNAS_CSV[c]}]" for c in cols]
     return out.to_csv(index=False).encode("utf-8-sig")
+
+
+@st.cache_data(show_spinner=False, max_entries=5)
+def exportar_excel(d: pd.DataFrame) -> bytes:
+    """Planilha Excel formatada: colunas separadas e ajustadas, cabeçalho, filtro e bordas."""
+    from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "OS detalhadas"
+    lado = Side(style="thin", color="BFBFBF")
+    borda = Border(left=lado, right=lado, top=lado, bottom=lado)
+
+    larguras = []
+    for j, col in enumerate(d.columns, start=1):
+        cab = ws.cell(row=1, column=j, value=str(col))
+        cab.font = Font(name="Arial", bold=True, color="FFFFFF")
+        cab.fill = PatternFill("solid", fgColor="1F3864")
+        cab.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cab.border = borda
+
+        maior = 0
+        for i, v in enumerate(d[col].tolist(), start=2):
+            formato, tam = None, 0
+            if pd.api.types.is_scalar(v) and pd.isna(v):
+                v = None
+            elif isinstance(v, pd.Timestamp):
+                v = v.to_pydatetime().replace(tzinfo=None)
+                formato, tam = "dd/mm/yyyy hh:mm", 16
+            elif isinstance(v, (bool, np.bool_)):
+                v = "Sim" if v else "Não"
+                tam = 3
+            elif isinstance(v, (int, float, np.integer, np.floating)):
+                v = v.item() if isinstance(v, np.generic) else v
+                if str(col).startswith("CUSTO"):
+                    formato = 'R$ #,##0.00'
+                elif isinstance(v, float):
+                    formato = "#,##0.00"
+                tam = len(f"{v:,.2f}") + (3 if str(col).startswith("CUSTO") else 0)
+            else:
+                v = ILLEGAL_CHARACTERS_RE.sub("", str(v))[:32767]
+                tam = max((len(t) for t in v.split("\n")), default=0)
+            cel = ws.cell(row=i, column=j, value=v)
+            if isinstance(v, str):
+                cel.data_type = "s"   # texto iniciado por "=" não vira fórmula
+            if formato:
+                cel.number_format = formato
+            cel.font = Font(name="Arial", size=10)
+            cel.alignment = Alignment(vertical="top", wrap_text=True)
+            cel.border = borda
+            maior = max(maior, tam)
+
+        largura = min(max(maior, len(str(col))) + 3, 60)
+        larguras.append(largura)
+        ws.column_dimensions[get_column_letter(j)].width = largura
+
+    # altura das linhas conforme o texto que precisa quebrar
+    for i in range(2, ws.max_row + 1):
+        linhas = 1
+        for j, largura in enumerate(larguras, start=1):
+            v = ws.cell(row=i, column=j).value
+            if isinstance(v, str):
+                linhas = max(linhas, sum(1 + len(t) // int(largura) for t in v.split("\n")))
+        ws.row_dimensions[i].height = 15 * min(linhas, 8)
+
+    ws.row_dimensions[1].height = 24
+    ws.freeze_panes = "B2"
+    ws.auto_filter.ref = ws.dimensions
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_title_rows = "1:1"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 # ==========================================
@@ -3600,9 +3698,6 @@ if st.session_state.aba_ativa == "dash":
         display: inline-block; margin-left: 6px; min-width: 2rem; padding: 0 8px;
         border-radius: 999px; background: #fff; color: #0B1220; font-size: 1.25rem;
     }}
-    /* dica ao passar o mouse: antes ficava clara sobre fundo branco */
-    [data-baseweb="tooltip"] > div, [data-testid="stTooltipContent"] {{ background: #16213A !important; }}
-    [data-testid="stTooltipContent"], [data-testid="stTooltipContent"] * {{ color: #F1F5F9 !important; }}
     </style>""", unsafe_allow_html=True)
 
     _b1, _b2 = st.columns([1.3, 3], vertical_alignment="center")
@@ -3662,9 +3757,16 @@ if st.session_state.aba_ativa == "dash":
             if "MO_HORAS" in exib.columns:
                 exib["MO_HORAS"] = exib["MO_HORAS"].round(2)
             st.dataframe(exib, use_container_width=True, hide_index=True)
-            st.download_button("⬇️ Baixar OS filtradas (CSV no mesmo formato da base)",
-                               exportar_formato_csv(base_det), file_name="OrdemServico_filtrado.csv",
-                               mime="text/csv", key="dash_download")
+            _dl_xlsx, _dl_csv = st.columns(2)
+            _dl_xlsx.download_button(
+                "⬇️ Baixar tabela em Excel (formatada)", exportar_excel(exib),
+                file_name="OrdemServico_detalhado.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dash_download_xlsx", type="primary", use_container_width=True)
+            _dl_csv.download_button(
+                "⬇️ Baixar CSV (mesmo formato da base)", exportar_formato_csv(base_det),
+                file_name="OrdemServico_filtrado.csv", mime="text/csv",
+                key="dash_download", use_container_width=True)
 
 
     total_os = len(d)
