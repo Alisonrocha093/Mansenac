@@ -3494,7 +3494,7 @@ st.sidebar.subheader("🎯 Filtros Dashboard")
 
 df_filtrado_dashboard = df.copy()
 
-OPC_FORA_PRAZO = "Programadas fora do prazo"   # opção calculada pela data atual (não existe na base)
+OPC_FORA_PRAZO = "PROGRAMADAS FORA DO PRAZO"   # opção calculada pela data atual (não existe na base)
 lista_status = ["Todos", OPC_FORA_PRAZO] + sorted(df["STATUS"].dropna().unique())
 status_escolhido = st.sidebar.selectbox("Filtrar por Status", lista_status)
 if status_escolhido == OPC_FORA_PRAZO:
