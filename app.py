@@ -794,7 +794,44 @@ def _geracao_sync():
     return time.time()
 
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner="Carregando as bases (OS e mão de obra)...")
+# --- Cópia local das bases: evita baixar do SharePoint a cada abertura do app ---
+PASTA_CACHE = ".cache_bases"
+VALIDADE_CACHE = 4 * 60 * 60   # segundos; depois disso a base é baixada de novo
+
+
+def _arquivo_cache(rotulo, url):
+    return os.path.join(PASTA_CACHE, f"{rotulo}_{hashlib.sha256(url.encode()).hexdigest()[:16]}.pkl")
+
+
+def _baixar_com_copia(rotulo, url):
+    """Usa a cópia salva se ainda for válida; senão baixa. Se o download falhar, usa a última cópia."""
+    arq = _arquivo_cache(rotulo, url)
+    salvo, quando = None, None
+    try:
+        salvo = pd.read_pickle(arq)
+        mtime = os.path.getmtime(arq)
+        quando = salvo.attrs.get("baixado_em")
+        if time.time() - mtime < VALIDADE_CACHE:
+            return salvo, "cópia salva no app", quando
+    except Exception:
+        pass
+    conteudo, erro = baixar_arquivo_compartilhado(url)
+    if erro:
+        if salvo is not None:
+            return salvo, "cópia salva no app (SharePoint indisponível)", quando
+        raise RuntimeError(f"Não foi possível baixar a base {rotulo} do link compartilhado ({erro}).")
+    df = ler_arquivo_os(conteudo, url.split("?")[0])
+    df.attrs["baixado_em"] = agora = pd.Timestamp.now()
+    try:
+        os.makedirs(PASTA_CACHE, exist_ok=True)
+        df.to_pickle(arq + ".tmp")
+        os.replace(arq + ".tmp", arq)
+    except OSError:
+        pass   # sem permissão de escrita: segue só com o cache em memória
+    return df, "OneDrive/SharePoint (link compartilhado)", agora
+
+
+@st.cache_resource(ttl=CACHE_TTL, max_entries=20, show_spinner="Carregando as bases (OS e mão de obra)...")
 def _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime, sync=0):
     """Lê UMA das bases (rotulo = 'OS' ou 'MO'). Erros são levantados (assim NÃO ficam em cache por 30 min).
     Retorna (df_bruto, origem, carregado_em); df_bruto=None quando nenhuma fonte foi configurada."""
@@ -802,10 +839,7 @@ def _carregar_base_cache(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local
     if arquivo_bytes is not None:
         return ler_arquivo_os(arquivo_bytes, nome_arquivo), f"arquivo enviado ({nome_arquivo})", agora
     if url:
-        conteudo, erro = baixar_arquivo_compartilhado(url)
-        if erro:
-            raise RuntimeError(f"Não foi possível baixar a base {rotulo} do link compartilhado ({erro}).")
-        return ler_arquivo_os(conteudo, url.split("?")[0]), "OneDrive/SharePoint (link compartilhado)", agora
+        return _baixar_com_copia(rotulo, url)
     if caminho_local:
         with open(caminho_local, "rb") as f:
             return ler_arquivo_os(f.read(), caminho_local), f"arquivo local ({os.path.basename(caminho_local)})", agora
@@ -822,6 +856,11 @@ def carregar_base(rotulo, url, arquivo_bytes, nome_arquivo, caminho_local, mtime
 
 
 def _limpar_bases():
+    try:
+        for nome in os.listdir(PASTA_CACHE):
+            os.utime(os.path.join(PASTA_CACHE, nome), (0, 0))
+    except OSError:
+        pass
     _carregar_base_cache.clear()
     _geracao_sync.clear()   # nova geração: todas as bases são relidas juntas
 
@@ -1328,10 +1367,12 @@ def classificar_texto_nlp(df: pd.DataFrame, coluna_texto: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Preparando as bases (datas, status, classificação NLP e mão de obra)...")
-def preparar_base(df_bruto: pd.DataFrame, df_bruto_mo=None, df_bruto_ss=None,
-                  df_bruto_prev=None, df_bruto_maq=None):
+def preparar_base(chave, _df_bruto: pd.DataFrame, _df_bruto_mo=None, _df_bruto_ss=None,
+                  _df_bruto_prev=None, _df_bruto_maq=None):
     """Padroniza o CSV e cria TODAS as colunas auxiliares usadas por dashboard, painel, pesquisa e chat.
     Retorna (OS, apontamentos_MO, solicitacoes_SS, erro_ss, extras). Só a base de OS é obrigatória."""
+    df_bruto, df_bruto_mo, df_bruto_ss = _df_bruto, _df_bruto_mo, _df_bruto_ss
+    df_bruto_prev, df_bruto_maq = _df_bruto_prev, _df_bruto_maq
     d = padronizar_base(df_bruto)
     hoje = pd.Timestamp.today().normalize()
 
@@ -3381,8 +3422,8 @@ def _carregar(rotulo, arquivo_padrao, upload, url):
 df_bruto, origem_base, erro_base, quando_os = _carregar("OS", ARQUIVO_PADRAO, arq_os_up, _secret("BASE_OS_URL"))
 df_bruto_mo, origem_mo, erro_mo, quando_mo = _carregar("MO", ARQUIVO_PADRAO_MO, arq_mo_up, _secret("BASE_MO_URL"))
 df_bruto_ss, origem_ss, erro_ss, quando_ss = _carregar("SS", ARQUIVO_PADRAO_SS, arq_ss_up, _secret("BASE_SS_URL"))
-df_bruto_prev, _, erro_prev, _ = _carregar("PREV", ARQUIVO_PADRAO_PREV, arq_prev_up, _secret("BASE_PREV_URL"))
-df_bruto_maq, _, erro_maq, _ = _carregar("MAQ", ARQUIVO_PADRAO_MAQ, arq_maq_up, _secret("BASE_MAQ_URL"))
+df_bruto_prev, _, erro_prev, quando_prev = _carregar("PREV", ARQUIVO_PADRAO_PREV, arq_prev_up, _secret("BASE_PREV_URL"))
+df_bruto_maq, _, erro_maq, quando_maq = _carregar("MAQ", ARQUIVO_PADRAO_MAQ, arq_maq_up, _secret("BASE_MAQ_URL"))
 for _erro in (erro_prev, erro_maq):
     if _erro:
         st.warning(f"⚠️ {_erro}")
@@ -3399,9 +3440,11 @@ if erro_mo:
 if erro_ss:
     st.warning(f"⚠️ Base de solicitações indisponível — o painel abre sem os dados cruzados das solicitações. {erro_ss}")
 
+# identifica a versão dos dados (e o dia, pois o atraso depende da data atual)
+_versao = (quando_os, quando_mo, quando_ss, quando_prev, quando_maq, pd.Timestamp.today().date())
 try:
     base_total, ap_total, ss_total, erro_ss_prep, extras_prep = preparar_base(
-        df_bruto, df_bruto_mo, df_bruto_ss, df_bruto_prev, df_bruto_maq)
+        _versao, df_bruto, df_bruto_mo, df_bruto_ss, df_bruto_prev, df_bruto_maq)
 except Exception as e:
     if df_bruto_mo is None:
         st.error(f"❌ A base não está no formato esperado: {e}")
@@ -3410,7 +3453,7 @@ except Exception as e:
     df_bruto_mo = None
     try:
         base_total, ap_total, ss_total, erro_ss_prep, extras_prep = preparar_base(
-            df_bruto, None, df_bruto_ss, df_bruto_prev, df_bruto_maq)
+            (_versao, "sem_mo"), df_bruto, None, df_bruto_ss, df_bruto_prev, df_bruto_maq)
     except Exception as e2:
         st.error(f"❌ A base não está no formato esperado: {e2}")
         st.stop()
@@ -3494,7 +3537,7 @@ st.sidebar.subheader("🎯 Filtros Dashboard")
 
 df_filtrado_dashboard = df.copy()
 
-OPC_FORA_PRAZO = "PROGRAMADAS FORA DO PRAZO"   # opção calculada pela data atual (não existe na base)
+OPC_FORA_PRAZO = "Programadas fora do prazo"   # opção calculada pela data atual (não existe na base)
 lista_status = ["Todos", OPC_FORA_PRAZO] + sorted(df["STATUS"].dropna().unique())
 status_escolhido = st.sidebar.selectbox("Filtrar por Status", lista_status)
 if status_escolhido == OPC_FORA_PRAZO:
@@ -3807,11 +3850,17 @@ if st.session_state.aba_ativa == "dash":
                 exib["MO_HORAS"] = exib["MO_HORAS"].round(2)
             st.dataframe(exib, use_container_width=True, hide_index=True)
             _dl_xlsx, _dl_csv = st.columns(2)
-            _dl_xlsx.download_button(
-                "⬇️ Baixar tabela em Excel (formatada)", exportar_excel(exib),
-                file_name="OrdemServico_detalhado.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="dash_download_xlsx", type="primary", use_container_width=True)
+            _assinatura = (visao, tuple(exib.columns), int(pd.util.hash_pandas_object(exib, index=False).sum()))
+            if st.session_state.get("excel_pedido") != _assinatura:
+                _dl_xlsx.button("📄 Gerar Excel formatado", key="dash_gerar_xlsx", type="primary",
+                                use_container_width=True, on_click=st.session_state.__setitem__,
+                                args=("excel_pedido", _assinatura))
+            else:
+                _dl_xlsx.download_button(
+                    "⬇️ Baixar tabela em Excel (formatada)", exportar_excel(exib),
+                    file_name="OrdemServico_detalhado.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dash_download_xlsx", type="primary", use_container_width=True)
             _dl_csv.download_button(
                 "⬇️ Baixar CSV (mesmo formato da base)", exportar_formato_csv(base_det),
                 file_name="OrdemServico_filtrado.csv", mime="text/csv",
