@@ -2538,6 +2538,12 @@ def titulo_grafico(titulo, nota=""):
     if nota:
         st.markdown(f'<div class="chart-note">{nota}</div>', unsafe_allow_html=True)
 
+def _programadas_vencidas(d):
+    """OS com status Programada cuja execução prevista é anterior à data atual (a de hoje ainda está no prazo)."""
+    hoje = pd.Timestamp.today().normalize()
+    return (d["STATUS_GRUPO"] == "Programadas") & (d["EXEC. PREVISTA"] < hoje)
+
+
 def card_kpi(titulo, valor, cor, sub="", delta=None, inverso=False):
     """delta em %. inverso=True => subir é ruim (ex.: custo, volume de OS)."""
     chip = ""
@@ -3715,7 +3721,8 @@ if st.session_state.aba_ativa == "dash":
         # o título muda junto com o filtro, o que faz a tabela abrir ao clicar e fechar ao limpar
         _titulo_tab = f"OS programadas para hoje ({_hoje_dia:%d/%m/%Y})" if _ativo_hoje else "Abrir tabela detalhada"
         with st.expander(_titulo_tab, expanded=_ativo_hoje):
-            visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Pendentes / Abertas", "Canceladas"]
+            visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Programadas fora do prazo",
+                      "Pendentes / Abertas", "Canceladas"]
             if TEM_CUSTO:
                 visoes.append("Custos (comparativo)")
             if TEM_MO:
@@ -3731,6 +3738,12 @@ if st.session_state.aba_ativa == "dash":
                             "SOLUÇÃO DO DEFEITO", coluna_comentario]
             elif visao == "Atrasadas":
                 base_det = d[d["ATRASADA"]].sort_values("DIAS_ATRASO", ascending=False)
+                cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "EXEC. PREVISTA", "DIAS_ATRASO",
+                            col_tipo_servico, "PLANO DE MANUTENÇÃO", coluna_comentario]
+            elif visao == "Programadas fora do prazo":
+                base_det = d[_programadas_vencidas(d)].sort_values("EXEC. PREVISTA").copy()
+                base_det["DIAS_ATRASO"] = (pd.Timestamp.today().normalize()
+                                           - base_det["EXEC. PREVISTA"].dt.normalize()).dt.days
                 cols_sel = ["CÓDIGO", "UNIDADE", "STATUS", "PRIORIDADE", "EXEC. PREVISTA", "DIAS_ATRASO",
                             col_tipo_servico, "PLANO DE MANUTENÇÃO", coluna_comentario]
             elif visao == "Pendentes / Abertas":
@@ -3834,6 +3847,8 @@ if st.session_state.aba_ativa == "dash":
         card_kpi("Backlog", fmt_int(n_pend), PALETA["roxo"], f"{fmt_int(n_prog)} programadas"),
         card_kpi("Canceladas", fmt_int(n_canc), PALETA["cinza"], f"{n_canc / total_os * 100:.1f}% do total".replace(".", ",")),
         card_kpi("Atrasadas", fmt_int(n_atras), PALETA["vermelho"], "pendentes com execução vencida"),
+        card_kpi("Programadas fora do prazo", fmt_int(int(_programadas_vencidas(d).sum())), PALETA["laranja"],
+                 f"execução prevista antes de {hoje:%d/%m/%Y}"),
         card_kpi("Prioridade ALTA em aberto", fmt_int(n_alta), PALETA["laranja"], "pendentes + programadas"),
         card_kpi("Corretivas emergenciais", fmt_int(n_emerg), PALETA["vermelho"],
                  f"{n_emerg / total_os * 100:.1f}% do total".replace(".", ",")),
