@@ -3494,9 +3494,12 @@ st.sidebar.subheader("🎯 Filtros Dashboard")
 
 df_filtrado_dashboard = df.copy()
 
-lista_status = ["Todos"] + sorted(df["STATUS"].dropna().unique())
+OPC_FORA_PRAZO = "Programadas fora do prazo"   # opção calculada pela data atual (não existe na base)
+lista_status = ["Todos", OPC_FORA_PRAZO] + sorted(df["STATUS"].dropna().unique())
 status_escolhido = st.sidebar.selectbox("Filtrar por Status", lista_status)
-if status_escolhido != "Todos":
+if status_escolhido == OPC_FORA_PRAZO:
+    df_filtrado_dashboard = df_filtrado_dashboard[_programadas_vencidas(df_filtrado_dashboard)]
+elif status_escolhido != "Todos":
     df_filtrado_dashboard = df_filtrado_dashboard[df_filtrado_dashboard["STATUS"] == status_escolhido]
 
 # 🛠️ Tipo de manutenção (valores reais da base: CORRETIVA PROGRAMADA, CORRETIVA EMERGENCIAL, CHECKLIST, ROTEIRO, MELHORIA)
@@ -3680,9 +3683,22 @@ if st.session_state.aba_ativa == "dash":
     _n_hoje = int(_mask_hoje.sum())
     _ativo_hoje = st.session_state.get("so_previstas_hoje", False)
 
+    # ---------- Filtro: programadas fora do prazo ----------
+    _mask_venc = _programadas_vencidas(df_filtrado_dashboard)
+    _n_venc = int(_mask_venc.sum())
+    _ativo_venc = st.session_state.get("so_fora_prazo", False)
+
+    def _alternar_fora_prazo():
+        ligado = not st.session_state.get("so_fora_prazo", False)
+        st.session_state["so_fora_prazo"] = ligado
+        if ligado:
+            st.session_state["so_previstas_hoje"] = False   # os dois filtros juntos não teriam resultado
+        st.session_state["visao_detalhe"] = "Programadas fora do prazo" if ligado else "Todas as OS"
+
     def _alternar_previstas_hoje():
         st.session_state["so_previstas_hoje"] = not st.session_state.get("so_previstas_hoje", False)
         if st.session_state["so_previstas_hoje"]:
+            st.session_state["so_fora_prazo"] = False
             st.session_state["visao_detalhe"] = "Todas as OS"   # evita abrir em outra visão (ex.: Atrasadas)
 
     # Cor indica o estado: verde = filtro ligado · âmbar = há OS para hoje · cinza = nenhuma
@@ -3706,9 +3722,27 @@ if st.session_state.aba_ativa == "dash":
     }}
     </style>""", unsafe_allow_html=True)
 
+    # Vermelho cheio = filtro ligado · contorno vermelho = há OS vencidas · cinza = nenhuma
+    _fundo_v = "#DC2626" if _ativo_venc else "#16213A"
+    _borda_v = "#F87171" if (_ativo_venc or _n_venc) else "#475569"
+    st.markdown(f"""<style>
+    .st-key-btn_fora_prazo button[data-testid] {{
+        background: {_fundo_v} !important; color: #FFFFFF !important; border: 2px solid {_borda_v} !important;
+        border-radius: 12px; min-height: 4rem;
+    }}
+    .st-key-btn_fora_prazo button p {{ font-size: 1.1rem !important; font-weight: 700; }}
+    </style>""", unsafe_allow_html=True)
+
     _b1, _b2 = st.columns([1.3, 3], vertical_alignment="center")
     _b1.button(_rotulo, key="btn_previstas_hoje", on_click=_alternar_previstas_hoje, use_container_width=True,
                help="Mostra só as OS com execução prevista para hoje, respeitando os demais filtros.")
+    _b1.button(f"✅ Só fora do prazo: **{_n_venc}** · limpar ✖" if _ativo_venc
+               else f"⏰ Programadas fora do prazo **{_n_venc}**",
+               key="btn_fora_prazo", on_click=_alternar_fora_prazo, use_container_width=True,
+               help="Mostra só as OS programadas com execução prevista anterior a hoje, respeitando os demais filtros.")
+    if _ativo_venc:
+        _b2.caption("Filtrando OS programadas fora do prazo.")
+        df_filtrado_dashboard = df_filtrado_dashboard[_mask_venc].copy()
     if _ativo_hoje:
         _b2.caption(f"Filtrando OS com execução prevista em {_hoje_dia:%d/%m/%Y}.")
         df_filtrado_dashboard = df_filtrado_dashboard[_mask_hoje].copy()
@@ -3720,7 +3754,9 @@ if st.session_state.aba_ativa == "dash":
         # ---------- Detalhamento das OS, junto ao botão de previstas para hoje ----------
         # o título muda junto com o filtro, o que faz a tabela abrir ao clicar e fechar ao limpar
         _titulo_tab = f"OS programadas para hoje ({_hoje_dia:%d/%m/%Y})" if _ativo_hoje else "Abrir tabela detalhada"
-        with st.expander(_titulo_tab, expanded=_ativo_hoje):
+        if _ativo_venc:
+            _titulo_tab = "OS programadas fora do prazo"
+        with st.expander(_titulo_tab, expanded=_ativo_hoje or _ativo_venc):
             visoes = ["Todas as OS", "Corretivas (falha/causa/solução)", "Atrasadas", "Programadas fora do prazo",
                       "Pendentes / Abertas", "Canceladas"]
             if TEM_CUSTO:
@@ -3794,6 +3830,7 @@ if st.session_state.aba_ativa == "dash":
     if TEM_MO and manut_escolhidos:
         ap_d = ap_d[ap_d["MANUTENTOR"].map(_norm).isin({_norm(n) for n in manut_escolhidos})]   # com filtro de manutentor, só os apontamentos dele(s)
     _filtros_ativos = ([f"Previstas para hoje ({_hoje_dia:%d/%m/%Y})"] if _ativo_hoje else []) + \
+                      (["Programadas fora do prazo"] if _ativo_venc else []) + \
                       ([f"Manutentor: {', '.join(manut_escolhidos)}"] if manut_escolhidos else []) + \
                       ([f"Solicitante: {', '.join(solic_escolhidos)}"] if solic_escolhidos else [])
     filtros_txt = (" · " + " · ".join(_esc(t) for t in _filtros_ativos)) if _filtros_ativos else ""
