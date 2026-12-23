@@ -3686,7 +3686,7 @@ if st.session_state.aba_ativa == "dash":
     # ---------- Filtro: programadas fora do prazo ----------
     _mask_venc = _programadas_vencidas(df_filtrado_dashboard)
     _n_venc = int(_mask_venc.sum())
-    _ativo_venc = st.session_state.get("so_fora_prazo", False)
+    _ativo_venc = False   # botão desativado: use "Filtrar por Status" na barra lateral
 
     def _alternar_fora_prazo():
         ligado = not st.session_state.get("so_fora_prazo", False)
@@ -3736,10 +3736,10 @@ if st.session_state.aba_ativa == "dash":
     _b1, _b2 = st.columns([1.3, 3], vertical_alignment="center")
     _b1.button(_rotulo, key="btn_previstas_hoje", on_click=_alternar_previstas_hoje, use_container_width=True,
                help="Mostra só as OS com execução prevista para hoje, respeitando os demais filtros.")
-    _b1.button(f"✅ Só fora do prazo: **{_n_venc}** · limpar ✖" if _ativo_venc
-               else f"⏰ Programadas fora do prazo **{_n_venc}**",
-               key="btn_fora_prazo", on_click=_alternar_fora_prazo, use_container_width=True,
-               help="Mostra só as OS programadas com execução prevista anterior a hoje, respeitando os demais filtros.")
+    # _b1.button(f"✅ Só fora do prazo: **{_n_venc}** · limpar ✖" if _ativo_venc
+    #            else f"⏰ Programadas fora do prazo **{_n_venc}**",
+    #            key="btn_fora_prazo", on_click=_alternar_fora_prazo, use_container_width=True,
+    #            help="Mostra só as OS programadas com execução prevista anterior a hoje, respeitando os demais filtros.")
     if _ativo_venc:
         _b2.caption("Filtrando OS programadas fora do prazo.")
         df_filtrado_dashboard = df_filtrado_dashboard[_mask_venc].copy()
